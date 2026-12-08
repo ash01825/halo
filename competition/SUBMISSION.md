@@ -9,7 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 - Category (optimization tracks): N/A (post-training track)
 - Reference row (optimization tracks): N/A (post-training track)
-- Best-use tracks: modal, white-circle, firecrawl, lovable
+- Best-use tracks: modal, white-circle, nebius, firecrawl, lovable
 - Team lead: @ash01825
 - Branch of the public fork that holds the final code: work
 

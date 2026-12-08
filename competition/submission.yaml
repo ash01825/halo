@@ -28,7 +28,7 @@ track: "ft-nemotron"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: ["modal", "white-circle", "firecrawl", "lovable"]
+partner_tracks: ["modal", "white-circle", "nebius", "firecrawl", "lovable"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
 title: "Forensic Numerical & Statistical Auditor for Financial Filings and Clinical Trials"
