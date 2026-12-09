@@ -21,9 +21,15 @@ logger = logging.getLogger(__name__)
 
 _MISSING_DATA_RE = re.compile(
     r"\b(?:missing|excluded|exclusion|unknown|not\s+reported|not\s+available|"
-    r"not\s+applicable|unclassified|declined|unspecified|subset|"
+    r"not\s+applicable|unclassified|declined|unspecified|subset|among\s+\d+\s+patients|"
     r"check\s+all|more\s+than\s+one|multiple\s+responses?|overlapping|overlap|"
-    r"complete[\s-]case|denominator[s]?\s+vary|different\s+denominators)\b",
+    r"complete[\s-]case|complete\s+data|denominator[s]?\s+vary|different\s+denominators|"
+    r"unique\s+drugs?|distinct\s+drugs?|stratif\w*|subgroups?|moderat\w*)\b",
+    re.IGNORECASE,
+)
+_SUBSET_SLASH_CELL_RE = re.compile(r"\b\d+\s*/\s*\d+\s*\(")
+_SECTION_OVERRIDE_RE = re.compile(
+    r"(?:\b[Nn]\s*=\s*\d+|\bsurvivors?\b|\bper\s+(?:vessel|lesion|eye|tooth|teeth|segment|sample|biopsy|procedure|cycle|visit)\b)",
     re.IGNORECASE,
 )
 _CONTINUOUS_CUE_RE = re.compile(
@@ -36,6 +42,15 @@ _PCT_CUE_RE = re.compile(r"(?:\(\s*%\s*\)|n\s*\(\s*%\s*\)|percent|%)", re.IGNORE
 _INT_ONLY_RE = re.compile(r"^\s*(\d{1,3}(?:,\d{3})*|\d+)\s*$")
 _SKIP_TOTAL_COL_RE = re.compile(
     r"(?:^p$|\bp[\s-]*val|^%$|^(?:percent(?:age)?|pct)$|\b(?:cor|or|rr|hr)\b|95%\s*ci|\bci\b)",
+    re.IGNORECASE,
+)
+_EMPTY_SECTION_CELLS = frozenset({"", "-", "—", "–", "…", "..."})
+POSTHOC_RE = re.compile(
+    r"\b(?:tukey|bonferroni|holm|hochberg|sidak|scheffe|dunnett|post[\s-]?hoc|adjusted\s+p)\b",
+    re.IGNORECASE,
+)
+EXACT_PERM_RE = re.compile(
+    r"\b(?:wilcoxon|mann[\s-]?whitney|signed[\s-]?rank|exact\s+sig|permutation)\b",
     re.IGNORECASE,
 )
 
@@ -278,6 +293,11 @@ def _mine_rule2_n_pct(tbl: dict[str, object], tbl_idx: int) -> list[dict[str, ob
     rows = tbl.get("rows", [])
     if not headers or not rows or is_row_percentage_table(headers, rows):
         return findings
+    # Skip tables that explicitly annotate subset denominators (e.g. "193/209 (92.3)") or have "Not reported" rows.
+    for row in rows:
+        row_lbl = row[0].strip() if row else ""
+        if _MISSING_DATA_RE.search(row_lbl) or any(_SUBSET_SLASH_CELL_RE.search(c) for c in row[1:]):
+            return findings
     ncols = max([len(r) for r in headers + rows], default=0)
 
     for col_idx in range(1, ncols):
@@ -295,13 +315,46 @@ def _mine_rule2_n_pct(tbl: dict[str, object], tbl_idx: int) -> list[dict[str, ob
 
         valid_count = 0
         col_mismatches: list[dict[str, object]] = []
+        section_override = False
+        # Track contiguous categorical sub-blocks to detect complete-case missingness (sum(p) ~ 100% at sum(n) < N).
+        block_np: list[tuple[int, float]] = []
+
+        def _is_complete_case_block(entries: list[tuple[int, float]]) -> bool:
+            if len(entries) < 2:
+                return False
+            sub_n = sum(n for n, _ in entries)
+            sub_p = sum(p for _, p in entries)
+            if sub_n <= 0 or sub_n >= denom or not (98.0 <= sub_p <= 102.0):
+                return False
+            return all(abs(p - (100.0 * n / sub_n)) <= 1.5 for n, p in entries)
+
+        pending_mismatches: list[dict[str, object]] = []
+        has_complete_case_block = False
         for row in rows:
             label = row[0].strip() if row else ""
             cell = row[col_idx].strip() if col_idx < len(row) else ""
+            is_section_row = all((row[c].strip() if c < len(row) else "") in _EMPTY_SECTION_CELLS for c in range(1, ncols))
+            if is_section_row:
+                if _is_complete_case_block(block_np):
+                    has_complete_case_block = True
+                    break
+                block_np = []
+                section_override = bool(_SECTION_OVERRIDE_RE.search(label))
+                continue
+            if section_override:
+                continue
             if _MISSING_DATA_RE.search(label) or _CONTINUOUS_CUE_RE.search(label) or COL_N_RE.search(label):
+                if _is_complete_case_block(block_np):
+                    has_complete_case_block = True
+                    break
+                block_np = []
                 continue
             m_cell = N_PCT_CELL_RE.match(cell)
             if m_cell is None:
+                if _is_complete_case_block(block_np):
+                    has_complete_case_block = True
+                    break
+                block_np = []
                 continue
             if "%" not in cell and not hdr_has_pct and not _PCT_CUE_RE.search(label):
                 continue
@@ -309,13 +362,14 @@ def _mine_rule2_n_pct(tbl: dict[str, object], tbl_idx: int) -> list[dict[str, ob
             p_rep = float(m_cell.group(4))
             if n_val > denom or p_rep > 100.0:
                 continue
+            block_np.append((n_val, p_rep))
             p_expected = 100.0 * n_val / denom
             diff = abs(p_rep - p_expected)
             if diff <= 1.5:
                 if not (n_val == 0 and p_rep == 0.0):
                     valid_count += 1
             else:
-                col_mismatches.append(
+                pending_mismatches.append(
                     {
                         "rule": "RULE_2_N_PCT",
                         "table_index": tbl_idx,
@@ -327,6 +381,10 @@ def _mine_rule2_n_pct(tbl: dict[str, object], tbl_idx: int) -> list[dict[str, ob
                         "evidence": f"{n_val}/{denom} = {p_expected:.2f}% vs reported {p_rep}% (diff={diff:.2f} pp)",
                     }
                 )
+
+        if has_complete_case_block or _is_complete_case_block(block_np):
+            continue
+        col_mismatches = pending_mismatches
         total_cells = valid_count + len(col_mismatches)
         if col_mismatches and valid_count >= 3 and len(col_mismatches) <= max(1, int(0.20 * total_cells)):
             findings.extend(col_mismatches)
@@ -405,28 +463,35 @@ def _mine_rule3_statcheck(text: str) -> list[dict[str, object]]:
     if not text:
         return findings
 
+    has_posthoc = bool(POSTHOC_RE.search(text))
+    has_exact = bool(EXACT_PERM_RE.search(text))
     for test_type, pattern in STAT_PATTERNS:
         for match in pattern.finditer(text):
             gd = match.groupdict()
+            if test_type == "t" and has_posthoc:
+                continue
             df_vals = tuple(float(gd[k]) for k in ("df1", "df2") if gd.get(k) is not None)
             res = compute_stat_p_interval(test_type, gd["stat"], df_vals)
             if res is None:
                 continue
             p_min, p_max, _ = res
             is_bad, comp_p = _check_p_contradiction((p_min, p_max), gd["op"], gd["pval"])
-            if is_bad:
-                findings.append(
-                    {
-                        "rule": "RULE_3_STATCHECK",
-                        "table_index": None,
-                        "error_type": "STAT_CONSISTENCY",
-                        "claim_text": match.group(0),
-                        "reported_value": float(gd["pval"]),
-                        "computed_value": round(comp_p, 6),
-                        "tolerance": 0.01,
-                        "evidence": f"{match.group(0)} yields p in [{p_min:.6f}, {p_max:.6f}]",
-                    }
-                )
+            if not is_bad:
+                continue
+            if test_type == "z" and has_exact and abs(float(gd["pval"]) - comp_p) <= 0.05:
+                continue
+            findings.append(
+                {
+                    "rule": "RULE_3_STATCHECK",
+                    "table_index": None,
+                    "error_type": "STAT_CONSISTENCY",
+                    "claim_text": match.group(0),
+                    "reported_value": float(gd["pval"]),
+                    "computed_value": round(comp_p, 6),
+                    "tolerance": 0.01,
+                    "evidence": f"{match.group(0)} yields p in [{p_min:.6f}, {p_max:.6f}]",
+                }
+            )
     return findings
 
 

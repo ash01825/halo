@@ -19,9 +19,9 @@ from scripts.competition.table_grid import expand_table_grid, parse_span_attr, r
 
 logger = logging.getLogger(__name__)
 
-_PMC_BUCKET = "pmc-oa-opendata"
+PMC_BUCKET = "pmc-oa-opendata"
 _TRAIN_PREFIXES = ("metadata/PMC95", "metadata/PMC102", "metadata/PMC108", "metadata/PMC113", "metadata/PMC117")
-_TEST_PREFIXES = ("metadata/PMC121", "metadata/PMC123", "metadata/PMC125", "metadata/PMC127", "metadata/PMC129", "metadata/PMC131")
+_TEST_PREFIXES = tuple(f"metadata/PMC{i}" for i in range(120, 133))
 
 _CLINICAL_TITLE_RE = re.compile(
     r"\b(?:randomized|randomised|clinical\s+trial|placebo|double[\s-]blind|open[\s-]label|"
@@ -56,7 +56,7 @@ def resolve_pmc_split(journal_key: str, pub_year: int) -> str | None:
     return None
 
 
-def _build_anonymous_s3_client(max_pool_connections: int = 32):
+def build_anonymous_s3_client(max_pool_connections: int = 32):
     return boto3.client(
         "s3",
         region_name="us-east-1",
@@ -64,8 +64,9 @@ def _build_anonymous_s3_client(max_pool_connections: int = 32):
     )
 
 
-def _s3_key_from_url(s3_url: str) -> str | None:
-    prefix = f"s3://{_PMC_BUCKET}/"
+def extract_s3_key_from_url(s3_url: str) -> str | None:
+    """Strip bucket prefix and query string from an s3://pmc-oa-opendata/ URL."""
+    prefix = f"s3://{PMC_BUCKET}/"
     if not s3_url.startswith(prefix):
         return None
     return s3_url[len(prefix) :].split("?", 1)[0]
@@ -270,7 +271,7 @@ def _truncate_prose_by_paragraphs(prose: str, max_chars: int = 8000) -> str:
 
 def _fetch_and_parse_article(s3_client, meta_key: str, target_split: str) -> dict[str, object] | None:
     try:
-        meta_obj = s3_client.get_object(Bucket=_PMC_BUCKET, Key=meta_key)
+        meta_obj = s3_client.get_object(Bucket=PMC_BUCKET, Key=meta_key)
         meta = json.loads(meta_obj["Body"].read().decode("utf-8"))
     except (ClientError, BotoCoreError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         logger.debug("Skipping PMC metadata %s: %s", meta_key, exc)
@@ -292,12 +293,12 @@ def _fetch_and_parse_article(s3_client, meta_key: str, target_split: str) -> dic
         if target_split == "train_val" and not (2020 <= cit_year <= 2024):
             return None
 
-    xml_key = _s3_key_from_url(str(meta.get("xml_url") or ""))
+    xml_key = extract_s3_key_from_url(str(meta.get("xml_url") or ""))
     if not xml_key:
         return None
 
     try:
-        xml_bytes = s3_client.get_object(Bucket=_PMC_BUCKET, Key=xml_key)["Body"].read()
+        xml_bytes = s3_client.get_object(Bucket=PMC_BUCKET, Key=xml_key)["Body"].read()
         root = etree.fromstring(xml_bytes)
     except (ClientError, BotoCoreError, etree.XMLSyntaxError) as exc:
         logger.debug("Skipping PMC XML %s: %s", xml_key, exc)
@@ -377,21 +378,25 @@ def _collect_split_articles(
     seen_ids: set[str] = set()
     scanned = 0
 
-    for prefix in prefixes:
-        if len(collected) >= target_count or scanned >= max_keys_scanned:
-            break
-        paginator = s3_client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=_PMC_BUCKET, Prefix=prefix, PaginationConfig={"PageSize": 250}):
+    per_prefix_cap = max(1, max_keys_scanned // max(1, len(prefixes)))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for prefix in prefixes:
             if len(collected) >= target_count or scanned >= max_keys_scanned:
                 break
-            keys = [obj["Key"] for obj in page.get("Contents", []) if obj["Key"].endswith(".json")]
-            if not keys:
-                continue
-            remaining_scan = max_keys_scanned - scanned
-            keys = keys[:remaining_scan]
-            scanned += len(keys)
+            prefix_scanned = 0
+            paginator = s3_client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=PMC_BUCKET, Prefix=prefix, PaginationConfig={"PageSize": 250}):
+                if len(collected) >= target_count or scanned >= max_keys_scanned or prefix_scanned >= per_prefix_cap:
+                    break
+                keys = [obj["Key"] for obj in page.get("Contents", []) if obj["Key"].endswith(".json")]
+                if not keys:
+                    continue
+                remaining_scan = min(max_keys_scanned - scanned, per_prefix_cap - prefix_scanned)
+                keys = keys[:remaining_scan]
+                scanned += len(keys)
+                prefix_scanned += len(keys)
 
-            with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = [pool.submit(_fetch_and_parse_article, s3_client, k, target_split) for k in keys]
                 for fut in as_completed(futures):
                     rec = fut.result()
@@ -417,7 +422,7 @@ def extract_pmc_articles(
 ) -> dict[str, int]:
     """Ingest PMC OA clinical trial XMLs anonymously from S3 and write split JSONLs."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    s3_client = _build_anonymous_s3_client(max_pool_connections=max(16, workers * 2))
+    s3_client = build_anonymous_s3_client(max_pool_connections=max(16, workers * 2))
     counts = {"train_val": 0, "test": 0}
 
     targets: list[tuple[str, tuple[str, ...], int]] = []
