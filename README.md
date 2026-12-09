@@ -16,7 +16,7 @@
 
 <br/>
 
-The `competition` branch of [Halo](https://github.com/whitecircle/halo) is where every Halo Competition participant starts. It is Halo 1.3.0 plus the `competition/` folder: the setup script, the submission manifest, a one-page description of your submission and `relaxed_repeats.py`, which measures a few rows with long launches at 2 repeats per side and previews any row at 1 or 2.
+The `competition` branch of [Halo](https://github.com/whitecircle/halo) is where every Halo Competition participant starts. It is Halo 1.3.1 plus the `competition/` folder: the setup script, the submission manifest, a one-page description of your submission and `relaxed_repeats.py`, which measures a few rows with long launches at 2 repeats per side and previews any row at 1 or 2.
 
 The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules that bind.
 
@@ -68,6 +68,7 @@ The branch can gain commits while the competition runs. Each line names a change
 - Dec 6, 20:14: the cutoff is Dec 13, 11:59 PM PT (Dec 14, 7:59 AM UTC). We rerun and judge every submission Dec 14–20 and announce the winners on Dec 21. This file, AGENTS.md, the setup script's closing message and the manifest's comment say the same.
 - Dec 7, 15:47: the lines dated Dec 6, 04:02 to 19:28 above arrived with this push, after the 20:14 line. Read them if you last looked at this list before now.
 - Dec 7, 20:49: fixes for the eight bugs reported in #436 to #443 are in, ahead of `main`. None changes a file the reference benchmarks hash, so a result you measured stays valid and you do not have to merge. `s3.py download` stops on a key with no file under it, and with `--overwrite` it removes your local folder only after it has listed the source and checked that it fits. Before, it removed the folder first, so a download that then failed its checks left you without it ([#436](https://github.com/whitecircle/halo/issues/436)). `whitehalo` passes over a Docker socket file that refuses the connection, so it finds a live rootless Docker, Docker Desktop or Podman socket ([#437](https://github.com/whitecircle/halo/issues/437)). A relative path in a request to `HaloClient(cwd=...)` starts from that directory, and a relative `--mount` host path is bound as a directory, where `--mount ./data:/data` became a Docker named volume `data` ([#443](https://github.com/whitecircle/halo/issues/443)). The `whitehalo` 1.3.0 on PyPI has neither fix: run `pip install ./packages/whitehalo` from the root of your checkout, which installs the same version and pulls the same images. `reattach_vision_tower.py` refuses an export that lacks a text-tower or head weight it replaces. Before, the artifact loaded that weight random-initialized ([#438](https://github.com/whitecircle/halo/issues/438)). With a pinned `flash_attention_4`, teacher distillation now checks the teacher, and self-distillation a separate reference model, before any weights load. Before, a softcapped model such as Gemma 2 27B loaded and then stopped in its first padded forward ([#439](https://github.com/whitecircle/halo/issues/439)). The `exam_qa` letter grading reads `Answer: B` where the letter ends its line, `**Answer:** B` too, and a boxed letter such as `\boxed{B}`, and only `the answer is C` outranks them. Before, a correct reply that named its letter only that way scored 0, and a reply with `(C)` earlier and `Answer: B` at its end was graded as C. So `exam_qa` rewards in training and `eval_env.py` scores change for such replies: score a base model and your trained model on the same commit ([#440](https://github.com/whitecircle/halo/issues/440)). A timed-out program in the in-process `python` tool or `calculate` now stops at its next loop iteration or function call. Before, it kept running in the background. A builtin call already running finishes first, and the checks make loops and calls in the tool run slower, up to about three times as long ([#441](https://github.com/whitecircle/halo/issues/441), [Sandbox](agent-docs/training-methods/async-grpo/environments/sandbox.md)). A resumed `openai_batched_generation.py` run replays a stored reply with no content, such as a reasoning reply cut at `max_tokens`, instead of sending it again ([#442](https://github.com/whitecircle/halo/issues/442)). The Docker and installation pages name Inkling 2's published server tag, where they told you to build the image. If you merge and a benchmark of your own runs `exam_qa` or the in-process tool, move `base_commit` to the tip and measure again.
+- Dec 9, 00:22: the branch is on Halo 1.3.1 and transformers 5.26.0, and its code does not import in the 1.3.0 images. To build on it, run `pip install whitehalo==1.3.1` and `whitehalo setup`, which pulls `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` or `:hopper-1.3.1` (add `--with-vllm` or `--with-vllm-inkling2` for a rollout server), then merge the tip, move `base_commit` to it and measure your base and head again with a new `--out`, because a `base_commit` from before the merge does not run in the 1.3.1 image and a result directory from the 1.3.0 image refuses the rerun. If you do not merge, keep `whitehalo==1.3.0` and the `-1.3.0` images. We rerun each submission in the image of the release its `base_commit` is on, so a result you measured stays valid; no file the reference benchmarks hash changed.
 
 ## Set up
 
@@ -92,25 +93,25 @@ The script is safe to run again. On a team, only the team lead runs it. The lead
 
 Halo needs NVIDIA Hopper (H100, H200) or Blackwell (B200, B300, RTX PRO 6000) GPUs on an x86_64 Linux machine, so it does not run on a laptop. On an RTX PRO 6000 (`RTX 6000 PRO` in the manifest), add `--attn_implementation=sdpa` after the `--` of a launch: the auto-selected FlashAttention-4 does not run on it. Expert parallelism does not run there either, because DeepEP needs NVLink between the GPUs. Only layouts without it, such as one GPU or plain FSDP2, can run on the card, and none has been validated there ([Supported matrix](human-docs/supported-matrix.md)).
 
-You write code and configs in your private copy and launch on a GPU machine: your own, or one from [Modal](human-docs/modal.md) or [HuggingFace Jobs](human-docs/huggingface-jobs.md). The jobs on those two pages run Halo 1.3.0 from the image, not your checkout, so changes you make to Halo's code do not reach them.
+You write code and configs in your private copy and launch on a GPU machine: your own, or one from [Modal](human-docs/modal.md) or [HuggingFace Jobs](human-docs/huggingface-jobs.md). The jobs on those two pages run Halo 1.3.1 from the image, not your checkout, so changes you make to Halo's code do not reach them.
 
 Install `whitehalo`, not `halo`: `pip install halo` is an unrelated package. `whitehalo` pulls the Halo image for your GPUs and runs Halo inside it, so nothing is compiled on your machine.
 
 ```bash
-pip install whitehalo==1.3.0 # Python 3.12 or newer
+pip install whitehalo==1.3.1 # Python 3.12 or newer
 whitehalo doctor             # checks Docker, the NVIDIA driver (R580 or newer), the GPU type and disk
 whitehalo setup              # pulls the image for your GPUs; add --with-vllm for online or environmental GRPO
 cp .env.example .env         # in your private copy: add HF_TOKEN, WHITECIRCLE_API_KEY and your other keys
 whitehalo launch sft examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml -n 1 -- --report_to=none
 ```
 
-`whitehalo setup` pulls the image of its own version and tags it for local use. Pin `whitehalo` to 1.3.0, the release this branch starts from, which pulls `public.ecr.aws/whitecircle/halo:blackwell-1.3.0` or `:hopper-1.3.0`; a later `whitehalo` would pull a later image. Run `whitehalo launch` from the root of your private copy: there it mounts your checkout at `/workspace`, and anywhere else it runs the image's own Halo without your changes. `whitehalo launch --help` lists the options, `--dry-run` prints the container command, and `whitehalo shell` opens a shell in the container. [whitehalo](human-docs/whitehalo.md) and [Installation](human-docs/installation.md) have the details, and [Quickstart](human-docs/quickstart.md) walks through a first run.
+`whitehalo setup` pulls the image of its own version and tags it for local use. Pin `whitehalo` to 1.3.1, the release this branch is on, which pulls `public.ecr.aws/whitecircle/halo:blackwell-1.3.1` or `:hopper-1.3.1`; another `whitehalo` would pull another image, and this branch's Halo does not import in the 1.3.0 images. A checkout from before the 1.3.1 merge keeps `whitehalo==1.3.0`, which pulls the `-1.3.0` images. Run `whitehalo launch` from the root of your private copy: there it mounts your checkout at `/workspace`, and anywhere else it runs the image's own Halo without your changes. `whitehalo launch --help` lists the options, `--dry-run` prints the container command, and `whitehalo shell` opens a shell in the container. [whitehalo](human-docs/whitehalo.md) and [Installation](human-docs/installation.md) have the details, and [Quickstart](human-docs/quickstart.md) walks through a first run.
 
-Inkling 2's rollout server is the one image you fetch yourself. This branch serves Inkling 2 from a newer vLLM build than the one `whitehalo` 1.3.0 pulls with `--with-vllm-inkling2`, and the trainer's startup check refuses the older build:
+Inkling 2's rollout server is its own vLLM build. `whitehalo setup --with-vllm-inkling2` pulls it, or pull and tag it yourself:
 
 ```bash
-docker pull public.ecr.aws/whitecircle/halo:vllm-0.34.0rc1.dev1133
-docker tag public.ecr.aws/whitecircle/halo:vllm-0.34.0rc1.dev1133 halo:vllm-0.34.0rc1.dev1133
+docker pull public.ecr.aws/whitecircle/halo:vllm-0.34.0rc1.dev1133-1.3.1
+docker tag public.ecr.aws/whitecircle/halo:vllm-0.34.0rc1.dev1133-1.3.1 halo:vllm-0.34.0rc1.dev1133
 ```
 
 ## Tracks
@@ -123,7 +124,7 @@ A project is one of two kinds, and its track ID names the kind and the model.
 | `opt-gemma`, `ft-gemma` | Google DeepMind | Gemma |
 | `opt-mistral`, `ft-mistral` | Mistral | Mistral |
 | `opt-inkling`, `ft-inkling` | Thinking Machines | Inkling |
-| `opt-meta`, `ft-meta` | Meta | Muse Glimmer or Muse Spark; Spark trains LoRA at EP8 on one 8× B300 node, for SFT and offline GRPO ([Muse Glimmer](agent-docs/models/muse-glimmer.md), [Muse Spark](agent-docs/models/muse-spark.md)). Support for both is on this branch and not in the 1.3.0 image's own Halo, so launch from your checkout (`whitehalo launch` from its root, or mount it at `/workspace`) |
+| `opt-meta`, `ft-meta` | Meta | Muse Glimmer or Muse Spark; Spark trains LoRA at EP8 on one 8× B300 node, for SFT and offline GRPO ([Muse Glimmer](agent-docs/models/muse-glimmer.md), [Muse Spark](agent-docs/models/muse-spark.md)). Launch from your checkout (`whitehalo launch` from its root, or mount it at `/workspace`) |
 | `opt-nemotron`, `ft-nemotron` | NVIDIA | Nemotron |
 | `opt-hf`, `ft-hf` | HuggingFace | `opt-hf`: the parts of Halo built on Hugging Face libraries; `ft-hf`: any other model on the Hub |
 
@@ -298,7 +299,8 @@ A bug in Halo, or a question about how Halo works, goes in an [issue](https://gi
 
 Halo is an open-source framework built by [White Circle](https://whitecircle.com) for training large language and multimodal models: pre-training, SFT, preference optimization and asynchronous multi-turn RL, on one GPU or across nodes. The full README, with the benchmarks and the design, is on [`main`](https://github.com/whitecircle/halo#readme).
 
-- **2026-12-01 — Halo 1.3.0.** The release this branch starts from, on Transformers 5.24.1 ([release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.0)).
+- **2026-12-09 — Halo 1.3.1.** The release this branch builds on now, with Transformers 5.26.0 ([release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.1)).
+- **2026-12-01 — Halo 1.3.0.** The release this branch started from, which shipped on Transformers 5.24.1 ([release notes](https://github.com/whitecircle/halo/releases/tag/v1.3.0)).
 
 Documentation: [human-docs/](human-docs/README.md) is the guide for people, and [agent-docs/](agent-docs/README.md) is the detailed reference. Recipes are under [examples/](examples/).
 
