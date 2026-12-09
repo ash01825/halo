@@ -4,6 +4,7 @@
 def expand_table_grid(
     raw_rows: list[list[tuple[str, int, int]]],
     repeat_rowspan: bool = False,
+    repeat_colspan: bool = False,
 ) -> list[list[str]]:
     """Expand (text, colspan, rowspan) cells into an aligned 2D string grid."""
     active_spans: dict[int, tuple[int, str]] = {}
@@ -29,7 +30,7 @@ def expand_table_grid(
             cspan = max(1, colspan)
             rspan = max(1, rowspan)
             for offset in range(cspan):
-                cell_txt = text if offset == 0 else ""
+                cell_txt = text if (offset == 0 or repeat_colspan) else ""
                 row_cells.append(cell_txt)
                 if rspan > 1:
                     active_spans[col_idx] = (rspan - 1, cell_txt)
@@ -39,3 +40,13 @@ def expand_table_grid(
         grid.append(row_cells)
 
     return grid
+
+
+def join_col_header(headers: list[list[str]], col_idx: int) -> str:
+    """Join multi-row header labels for a column while deduplicating consecutive repeats."""
+    parts = [h[col_idx].strip() for h in headers if col_idx < len(h) and h[col_idx].strip()]
+    deduped: list[str] = []
+    for part in parts:
+        if not deduped or deduped[-1] != part:
+            deduped.append(part)
+    return " / ".join(deduped)

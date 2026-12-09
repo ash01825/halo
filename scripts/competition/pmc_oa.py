@@ -131,7 +131,7 @@ def _parse_jats_tables(root: etree._Element) -> list[dict[str, object]]:
                 if any(text for text, _, _ in cells):
                     raw_headers.append(cells)
 
-        headers = expand_table_grid(raw_headers, repeat_rowspan=True)
+        headers = expand_table_grid(raw_headers, repeat_rowspan=True, repeat_colspan=True)
         rows: list[list[str]] = []
         tbodies = tbl.findall("tbody")
         if not tbodies:

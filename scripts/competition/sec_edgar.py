@@ -186,7 +186,7 @@ def _parse_statement_html(html: str) -> dict[str, object] | None:
     if len(raw_rows) < 3:
         return None
 
-    headers = expand_table_grid(raw_headers, repeat_rowspan=True)
+    headers = expand_table_grid(raw_headers, repeat_rowspan=True, repeat_colspan=True)
     rows = expand_table_grid(raw_rows, repeat_rowspan=False)
 
     # Normalize column width across headers and rows.
