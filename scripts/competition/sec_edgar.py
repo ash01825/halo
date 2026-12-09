@@ -15,11 +15,11 @@ from bs4 import BeautifulSoup, Tag
 import requests
 
 from scripts.competition.numeric_parsing import (
-    check_column_sum_ulp,
-    count_nontrivial_numbers,
+    audit_sec_statement_totals,
+    extract_nontrivial_numbers,
     parse_financial_number,
 )
-from scripts.competition.table_grid import expand_table_grid
+from scripts.competition.table_grid import expand_table_grid, parse_span_attr, render_pipe_lines
 
 logger = logging.getLogger(__name__)
 
@@ -40,16 +40,6 @@ _RECONCILIATION_RE = re.compile(
     r"\b(?:non-gaap|adjusted\s+ebitda|adjusted\s+net|reconciliation|as\s+reported|pro\s+forma)\b",
     re.IGNORECASE,
 )
-_PER_SHARE_ROW_RE = re.compile(
-    r"\b(?:per\s+share|eps|weighted[\s-]average|shares\s+outstanding|in\s+shares|ratio|margin|percent|%)\b",
-    re.IGNORECASE,
-)
-_MAJOR_SECTION_RE = re.compile(
-    r"\b(?:liabilities\s+and\s+(?:stockholders|shareholders)|(?:stockholders|shareholders)['’]?\s+equity|"
-    r"cash\s+flows\s+from\s+(?:operating|investing|financing)|operating\s+activities|"
-    r"investing\s+activities|financing\s+activities)\b",
-    re.IGNORECASE,
-)
 
 
 def resolve_user_agent(cli_user_agent: str | None) -> str:
@@ -66,7 +56,7 @@ def resolve_user_agent(cli_user_agent: str | None) -> str:
 def resolve_sec_split(cik: str, filing_year: int) -> str | None:
     """Assign deterministic zero-leakage split by (CIK, filing_year)."""
     bucket = zlib.crc32(cik.encode("utf-8")) % 5
-    if bucket == 0 and filing_year == 2025:
+    if bucket == 0 and filing_year >= 2025:
         return "test"
     if bucket != 0 and filing_year in (2022, 2023, 2024):
         return "train_val"
@@ -123,32 +113,17 @@ class _RateLimitedSecClient:
 
 
 def _clean_cell_text(cell: Tag) -> str:
-    """Extract cell text after stripping superscript footnote markers."""
-    clone = BeautifulSoup(str(cell), "lxml")
-    for sup in clone.find_all("sup"):
-        sup.decompose()
-    text = clone.get_text(" ", strip=True)
-    text = re.sub(r"\s+", " ", text).strip()
-    # Clean standalone trailing footnote tag like "[1]" while keeping "(1,420)".
-    text = re.sub(r"\s*\[\d+\]\s*$", "", text).strip()
-    return text
+    """Extract normalized cell text (after superscript tags have been decomposed)."""
+    text = re.sub(r"\s+", " ", cell.get_text(" ", strip=True)).strip()
+    return re.sub(r"\s*\[\d+\]\s*$", "", text).strip()
 
 
 def _extract_raw_row_cells(tr: Tag) -> list[tuple[str, int, int]]:
     """Extract (text, colspan, rowspan) tuples from an HTML table row."""
-    cells: list[tuple[str, int, int]] = []
-    for cell in tr.find_all(["th", "td"], recursive=False):
-        text = _clean_cell_text(cell)
-        try:
-            colspan = int(cell.get("colspan", 1))
-        except (TypeError, ValueError):
-            colspan = 1
-        try:
-            rowspan = int(cell.get("rowspan", 1))
-        except (TypeError, ValueError):
-            rowspan = 1
-        cells.append((text, colspan, rowspan))
-    return cells
+    return [
+        (_clean_cell_text(cell), parse_span_attr(cell.get("colspan")), parse_span_attr(cell.get("rowspan")))
+        for cell in tr.find_all(["th", "td"], recursive=False)
+    ]
 
 
 def _detect_unit_scale(text_blobs: list[str]) -> str:
@@ -166,6 +141,8 @@ def _parse_statement_html(html: str) -> dict[str, object] | None:
     report_table = soup.find("table", class_="report") or soup.find("table")
     if report_table is None:
         return None
+    for sup in report_table.find_all("sup"):
+        sup.decompose()
 
     raw_headers: list[list[tuple[str, int, int]]] = []
     raw_rows: list[list[tuple[str, int, int]]] = []
@@ -212,82 +189,10 @@ def _parse_statement_html(html: str) -> dict[str, object] | None:
     }
 
 
-def _prescreen_statement_ulp(rows: list[list[str]]) -> dict[str, object]:
-    """Check Total rows against contiguous addends or unconsumed subtotals within +-1 ULP."""
-    max_cols = len(rows[0]) if rows else 0
-    checks: list[dict[str, object]] = []
-    passed = True
-    any_ulp_trap = False
-
-    for col_idx in range(1, max_cols):
-        block_addends: list[tuple[Decimal, int]] = []
-        unconsumed_totals: list[tuple[Decimal, int]] = []
-
-        for row in rows:
-            label = row[0].strip()
-            label_lower = label.lower()
-            is_empty_data_row = all(not c.strip() for c in row[1:])
-            parsed = parse_financial_number(row[col_idx])
-
-            if parsed is None:
-                if label and is_empty_data_row:
-                    block_addends = []
-                    if _MAJOR_SECTION_RE.search(label):
-                        unconsumed_totals = []
-                continue
-
-            if _PER_SHARE_ROW_RE.search(label):
-                continue
-
-            is_total = label_lower.startswith("total ") or label_lower == "total"
-            if is_total:
-                candidates: list[tuple[int, list[tuple[Decimal, int]]]] = []
-                if len(block_addends) >= 2:
-                    candidates.append((0, block_addends))
-                if len(unconsumed_totals) >= 2:
-                    for tail_len in range(2, len(unconsumed_totals) + 1):
-                        candidates.append((tail_len, unconsumed_totals[-tail_len:]))
-                if unconsumed_totals and block_addends:
-                    candidates.append((len(unconsumed_totals), unconsumed_totals + block_addends))
-
-                if candidates:
-                    results = [
-                        (consumed_n, check_column_sum_ulp(cands, parsed, extra_ulp_slack=1))
-                        for consumed_n, cands in candidates
-                    ]
-                    consumed_n, best = min(results, key=lambda item: Decimal(item[1]["abs_diff"]))
-                    checks.append({"col": col_idx, "label": label, **best})
-                    if not best["is_rounding_consistent"]:
-                        passed = False
-                    else:
-                        if best["is_benign_ulp_trap"]:
-                            any_ulp_trap = True
-                        if consumed_n > 0:
-                            unconsumed_totals = unconsumed_totals[:-consumed_n] + [parsed]
-                        else:
-                            unconsumed_totals.append(parsed)
-                else:
-                    unconsumed_totals.append(parsed)
-                block_addends = []
-            else:
-                block_addends.append(parsed)
-
-    return {
-        "passed": passed,
-        "num_checks": len(checks),
-        "has_ulp_rounding_trap": any_ulp_trap,
-        "checks": checks[:12],
-    }
-
-
 def _render_plain_summary(report_name: str, parsed: dict[str, object]) -> str:
     lines = [report_name, f"Unit scale: {parsed['unit_scale']}"]
-    for h in parsed["headers"]:
-        lines.append(" | ".join(h))
-    for r in parsed["rows"]:
-        lines.append(" | ".join(r))
-    for fn in parsed["footnotes"]:
-        lines.append(fn)
+    lines.extend(render_pipe_lines(parsed["headers"], parsed["rows"]))
+    lines.extend(parsed["footnotes"])
     return "\n".join(lines)
 
 
@@ -381,7 +286,7 @@ def extract_sec_statements(
                     continue
 
                 reports = _select_statement_reports(summary_xml)
-                for rep in reports[:4]:
+                for rep in reports:
                     if cik_docs >= max_docs_per_cik or counts[split] >= max_docs_per_split:
                         break
                     stmt_url = f"{base_filing_url}/{rep['html_file']}"
@@ -392,13 +297,14 @@ def extract_sec_statements(
                     if parsed is None:
                         continue
 
-                    ulp_audit = _prescreen_statement_ulp(parsed["rows"])
-                    if not ulp_audit["passed"]:
+                    audit = audit_sec_statement_totals(parsed["rows"])
+                    if not audit["passed"]:
                         counts["discarded_ulp"] += 1
                         continue
+                    ulp_audit = {k: v for k, v in audit.items() if k != "verified_blocks"}
 
                     plain_text = _render_plain_summary(rep["short_name"], parsed)
-                    nontrivial = count_nontrivial_numbers(plain_text)
+                    nontrivial = extract_nontrivial_numbers(plain_text)
                     if len(nontrivial) < 4:
                         counts["discarded_small"] += 1
                         continue

@@ -1,4 +1,4 @@
-"""Exact Decimal number parsing, ULP rounding checks, and non-trivial filtering."""
+"""Exact Decimal number parsing, ULP rounding checks, and SEC block scanning."""
 
 from decimal import Decimal, InvalidOperation
 import re
@@ -7,10 +7,30 @@ TRIVIAL_NUMBERS = frozenset({Decimal("0"), Decimal("1"), Decimal("2"), Decimal("
 _YEAR_MIN = Decimal("1990")
 _YEAR_MAX = Decimal("2030")
 
+PER_SHARE_ROW_RE = re.compile(
+    r"\b(?:per\s+share|eps|weighted[\s-]average|shares\s+outstanding|in\s+shares|ratio|margin|percent|%)\b",
+    re.IGNORECASE,
+)
+TOTAL_LABEL_RE = re.compile(r"^total(?:\s+|$)", re.IGNORECASE)
+MAJOR_SECTION_RE = re.compile(
+    r"\b(?:liabilities\s+and\s+(?:stockholders|shareholders)|(?:stockholders|shareholders)['’]?\s+equity|"
+    r"cash\s+flows\s+from\s+(?:operating|investing|financing)|operating\s+activities|"
+    r"investing\s+activities|financing\s+activities)\b",
+    re.IGNORECASE,
+)
+COL_N_RE = re.compile(r"\b[Nn]\s*=\s*(\d{1,3}(?:,\d{3})*|\d+)\b")
+N_PCT_CELL_RE = re.compile(r"^(\s*)(\d{1,3}(?:,\d{3})*|\d+)(\s*\(\s*)(\d+(?:\.\d+)?)(\s*%?\s*\)\s*)$")
+
 _TEXT_NUMBER_RE = re.compile(
     r"[\$€£¥]?\s*\(\s*[-−+]?\s*[\$€£¥]?\s*(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)\s*%?\s*\)"
     r"|[-−+]?\s*[\$€£¥]?\s*(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|(?<!\d)\.\d+)\s*%?"
 )
+
+
+def count_decimal_places(num_str: str) -> int:
+    """Return the number of digits after the decimal point in a numeric string."""
+    s = num_str.strip()
+    return len(s.split(".", 1)[1]) if "." in s else 0
 
 
 def _normalize_numeric_token(raw: str) -> tuple[str, bool] | None:
@@ -59,15 +79,10 @@ def parse_financial_number(raw: str) -> tuple[Decimal, int] | None:
         return None
     if is_negative and val != 0:
         val = -val
-    decimal_places = len(digits.split(".", 1)[1]) if "." in digits else 0
-    return val, decimal_places
+    return val, count_decimal_places(digits)
 
 
-def _is_bare_year(val: Decimal, decimal_places: int) -> bool:
-    return decimal_places == 0 and _YEAR_MIN <= val <= _YEAR_MAX
-
-
-def count_nontrivial_numbers(text: str) -> list[Decimal]:
+def extract_nontrivial_numbers(text: str) -> list[Decimal]:
     """Return deduplicated non-trivial Decimal values found in text."""
     seen: set[Decimal] = set()
     ordered: list[Decimal] = []
@@ -76,7 +91,8 @@ def count_nontrivial_numbers(text: str) -> list[Decimal]:
         if parsed is None:
             continue
         val, dp = parsed
-        if abs(val) in TRIVIAL_NUMBERS or _is_bare_year(val, dp):
+        abs_val = abs(val)
+        if abs_val in TRIVIAL_NUMBERS or (dp == 0 and _YEAR_MIN <= abs_val <= _YEAR_MAX):
             continue
         norm = val.normalize() if val != 0 else Decimal("0")
         if norm not in seen:
@@ -95,8 +111,6 @@ def check_column_sum_ulp(
     computed_sum = sum((val for val, _ in addends), Decimal("0"))
     abs_diff = abs(computed_sum - total_val)
 
-    # Half-ULP error budget: each printed number x_i represents [x_i - 0.5*10^-dp_i, x_i + 0.5*10^-dp_i],
-    # plus 0.5*10^-total_dp for the printed total, plus optional extra_ulp_slack * 10^-total_dp.
     half_ulp_sum = sum((Decimal("0.5") * (Decimal(10) ** (-dp)) for _, dp in addends), Decimal("0"))
     half_ulp_total = Decimal("0.5") * (Decimal(10) ** (-total_dp))
     ulp_total = Decimal(10) ** (-total_dp)
@@ -104,14 +118,100 @@ def check_column_sum_ulp(
 
     is_exact = abs_diff == Decimal("0")
     is_rounding_consistent = abs_diff <= max_rounding_slack
-    is_benign_ulp_trap = (not is_exact) and is_rounding_consistent
-
     return {
         "is_exact": is_exact,
         "is_rounding_consistent": is_rounding_consistent,
-        "is_benign_ulp_trap": is_benign_ulp_trap,
+        "is_benign_ulp_trap": (not is_exact) and is_rounding_consistent,
         "computed_sum": str(computed_sum),
         "reported_total": str(total_val),
         "abs_diff": str(abs_diff),
         "max_rounding_slack": str(max_rounding_slack),
+    }
+
+
+def audit_sec_statement_totals(rows: list[list[str]]) -> dict[str, object]:
+    """Reconcile SEC statement Total rows against leaf addend blocks and unconsumed subtotals."""
+    if not rows:
+        return {"passed": True, "num_checks": 0, "has_ulp_rounding_trap": False, "checks": [], "verified_blocks": []}
+
+    max_cols = len(rows[0])
+    checks: list[dict[str, object]] = []
+    verified_blocks: list[dict[str, object]] = []
+    passed = True
+    any_ulp_trap = False
+
+    for col_idx in range(1, max_cols):
+        # Track (row_index, value, dp, raw_text) for block addends and unconsumed subtotals.
+        block_addends: list[tuple[int, Decimal, int, str]] = []
+        unconsumed_totals: list[tuple[int, Decimal, int, str]] = []
+
+        for r_idx, row in enumerate(rows):
+            label = row[0].strip()
+            is_empty_data_row = all(not c.strip() for c in row[1:])
+            cell_raw = row[col_idx] if col_idx < len(row) else ""
+            parsed = parse_financial_number(cell_raw)
+
+            if parsed is None:
+                if label and is_empty_data_row:
+                    block_addends = []
+                    if MAJOR_SECTION_RE.search(label):
+                        unconsumed_totals = []
+                continue
+
+            if PER_SHARE_ROW_RE.search(label):
+                continue
+
+            if TOTAL_LABEL_RE.match(label):
+                candidates: list[tuple[int, list[tuple[int, Decimal, int, str]]]] = []
+                if len(block_addends) >= 2:
+                    candidates.append((0, block_addends))
+                if len(unconsumed_totals) >= 2:
+                    for tail_len in range(2, len(unconsumed_totals) + 1):
+                        candidates.append((tail_len, unconsumed_totals[-tail_len:]))
+                if unconsumed_totals and block_addends:
+                    candidates.append((len(unconsumed_totals), unconsumed_totals + block_addends))
+
+                if candidates:
+                    results = [
+                        (
+                            consumed_n,
+                            cands,
+                            check_column_sum_ulp([(v, dp) for _, v, dp, _ in cands], parsed, extra_ulp_slack=1),
+                        )
+                        for consumed_n, cands in candidates
+                    ]
+                    consumed_n, best_cands, best = min(results, key=lambda item: Decimal(item[2]["abs_diff"]))
+                    checks.append({"col": col_idx, "label": label, **best})
+                    if not best["is_rounding_consistent"]:
+                        passed = False
+                    else:
+                        if best["is_benign_ulp_trap"]:
+                            any_ulp_trap = True
+                        verified_blocks.append(
+                            {
+                                "total_row": r_idx,
+                                "col_idx": col_idx,
+                                "total_val": parsed[0],
+                                "total_dp": parsed[1],
+                                "computed_sum": Decimal(best["computed_sum"]),
+                                "slack": Decimal(best["max_rounding_slack"]),
+                                "addends": best_cands,
+                            }
+                        )
+                        if consumed_n > 0:
+                            unconsumed_totals = unconsumed_totals[:-consumed_n] + [(r_idx, parsed[0], parsed[1], cell_raw)]
+                        else:
+                            unconsumed_totals.append((r_idx, parsed[0], parsed[1], cell_raw))
+                else:
+                    unconsumed_totals.append((r_idx, parsed[0], parsed[1], cell_raw))
+                block_addends = []
+            else:
+                block_addends.append((r_idx, parsed[0], parsed[1], cell_raw))
+
+    return {
+        "passed": passed,
+        "num_checks": len(checks),
+        "has_ulp_rounding_trap": any_ulp_trap,
+        "checks": checks[:12],
+        "verified_blocks": verified_blocks,
     }

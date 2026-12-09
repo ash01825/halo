@@ -11,10 +11,11 @@ import zlib
 import boto3
 from botocore import UNSIGNED
 from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 from lxml import etree
 
-from scripts.competition.numeric_parsing import count_nontrivial_numbers
-from scripts.competition.table_grid import expand_table_grid
+from scripts.competition.numeric_parsing import extract_nontrivial_numbers
+from scripts.competition.table_grid import expand_table_grid, parse_span_attr, render_pipe_lines
 
 logger = logging.getLogger(__name__)
 
@@ -92,24 +93,11 @@ def _extract_clean_element_text(elem: etree._Element) -> str:
 
 
 def _extract_raw_jats_tr(tr: etree._Element) -> list[tuple[str, int, int]]:
-    cells: list[tuple[str, int, int]] = []
-    for cell in tr:
-        if not isinstance(cell.tag, str):
-            continue
-        local = etree.QName(cell).localname
-        if local not in ("th", "td"):
-            continue
-        text = _extract_clean_element_text(cell)
-        try:
-            colspan = int(cell.get("colspan", "1"))
-        except ValueError:
-            colspan = 1
-        try:
-            rowspan = int(cell.get("rowspan", "1"))
-        except ValueError:
-            rowspan = 1
-        cells.append((text, colspan, rowspan))
-    return cells
+    return [
+        (_extract_clean_element_text(cell), parse_span_attr(cell.get("colspan")), parse_span_attr(cell.get("rowspan")))
+        for cell in tr
+        if isinstance(cell.tag, str) and etree.QName(cell).localname in ("th", "td")
+    ]
 
 
 def _parse_jats_tables(root: etree._Element) -> list[dict[str, object]]:
@@ -259,22 +247,33 @@ def _render_plain_pmc(title: str, tables: list[dict[str, object]], prose: str) -
     for tbl in tables:
         if tbl["label"] or tbl["caption"]:
             parts.append(f"{tbl['label']} {tbl['caption']}".strip())
-        for h in tbl["headers"]:
-            parts.append(" | ".join(h))
-        for r in tbl["rows"]:
-            parts.append(" | ".join(r))
-        for fn in tbl["footnotes"]:
-            parts.append(fn)
+        parts.extend(render_pipe_lines(tbl["headers"], tbl["rows"]))
+        parts.extend(tbl["footnotes"])
     if prose:
         parts.append(prose)
     return "\n".join(parts)
+
+
+def _truncate_prose_by_paragraphs(prose: str, max_chars: int = 8000) -> str:
+    """Truncate prose cleanly at paragraph boundaries without slicing inside numbers."""
+    if len(prose) <= max_chars:
+        return prose
+    kept: list[str] = []
+    total = 0
+    for para in prose.split("\n\n"):
+        if total + len(para) + 2 > max_chars:
+            break
+        kept.append(para)
+        total += len(para) + 2
+    return "\n\n".join(kept)
 
 
 def _fetch_and_parse_article(s3_client, meta_key: str, target_split: str) -> dict[str, object] | None:
     try:
         meta_obj = s3_client.get_object(Bucket=_PMC_BUCKET, Key=meta_key)
         meta = json.loads(meta_obj["Body"].read().decode("utf-8"))
-    except Exception:
+    except (ClientError, BotoCoreError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        logger.debug("Skipping PMC metadata %s: %s", meta_key, exc)
         return None
 
     if not meta.get("is_pmc_openaccess") or meta.get("is_retracted") or meta.get("is_historical_ocr"):
@@ -300,7 +299,8 @@ def _fetch_and_parse_article(s3_client, meta_key: str, target_split: str) -> dic
     try:
         xml_bytes = s3_client.get_object(Bucket=_PMC_BUCKET, Key=xml_key)["Body"].read()
         root = etree.fromstring(xml_bytes)
-    except Exception:
+    except (ClientError, BotoCoreError, etree.XMLSyntaxError) as exc:
+        logger.debug("Skipping PMC XML %s: %s", xml_key, exc)
         return None
 
     pub_year = _extract_pub_year(root, citation)
@@ -323,16 +323,15 @@ def _fetch_and_parse_article(s3_client, meta_key: str, target_split: str) -> dic
         return None
 
     plain_text = _render_plain_pmc(title, tables, results_prose)
-    nontrivial = count_nontrivial_numbers(plain_text)
+    nontrivial = extract_nontrivial_numbers(plain_text)
     if len(nontrivial) < 4:
         return None
 
     est_tokens = max(1, len(plain_text) // 4)
     if est_tokens > 8000:
-        # Keep the tables + trimmed results prose if full article exceeds 8K est. tokens.
-        trimmed_prose = results_prose[:8000]
+        trimmed_prose = _truncate_prose_by_paragraphs(results_prose, max_chars=8000)
         plain_text = _render_plain_pmc(title, tables[:3], trimmed_prose)
-        nontrivial = count_nontrivial_numbers(plain_text)
+        nontrivial = extract_nontrivial_numbers(plain_text)
         est_tokens = max(1, len(plain_text) // 4)
         if len(nontrivial) < 4 or est_tokens > 8000:
             return None

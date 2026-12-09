@@ -1,4 +1,14 @@
-"""HTML and JATS XML table grid expansion handling colspan and rowspan."""
+"""Shared HTML and JATS XML table grid expansion and header helpers."""
+
+
+def parse_span_attr(raw_val: str | None) -> int:
+    """Parse an HTML/XML colspan or rowspan attribute safely."""
+    if not raw_val:
+        return 1
+    try:
+        return max(1, int(raw_val))
+    except (TypeError, ValueError):
+        return 1
 
 
 def expand_table_grid(
@@ -50,3 +60,16 @@ def join_col_header(headers: list[list[str]], col_idx: int) -> str:
         if not deduped or deduped[-1] != part:
             deduped.append(part)
     return " / ".join(deduped)
+
+
+def get_innermost_header_cell(headers: list[list[str]], col_idx: int) -> str:
+    """Return the bottom-most non-empty header label for a column."""
+    for h_row in reversed(headers):
+        if col_idx < len(h_row) and h_row[col_idx].strip():
+            return h_row[col_idx].strip()
+    return ""
+
+
+def render_pipe_lines(headers: list[list[str]], rows: list[list[str]]) -> list[str]:
+    """Render headers and rows as pipe-delimited plain text lines for token counting."""
+    return [" | ".join(r) for r in headers + rows]
