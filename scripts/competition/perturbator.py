@@ -15,6 +15,7 @@ from scripts.competition.numeric_parsing import (
     PER_SHARE_ROW_RE,
     TOTAL_LABEL_RE,
     audit_sec_statement_totals,
+    check_column_sum_ulp,
     count_decimal_places,
     extract_nontrivial_numbers,
     parse_financial_number,
@@ -442,6 +443,44 @@ def _build_audit_item(
     }
 
 
+def _build_sec_ulp_trap(rec: dict[str, object], rng: random.Random) -> dict[str, object] | None:
+    """Create a genuine +-1 ULP rounding-cascade CLEAN trap on a verified SEC statement."""
+    rows = rec.get("rows", [])
+    if not rows:
+        return None
+    blocks = [
+        b
+        for b in audit_sec_statement_totals(rows)["verified_blocks"]
+        if len(b["addends"]) >= 3 and b["total_val"] == b["computed_sum"] and abs(b["total_val"]) >= 10
+    ]
+    if not blocks:
+        return None
+
+    rng.shuffle(blocks)
+    for blk in blocks:
+        dp = blk["total_dp"]
+        ulp = Decimal(10) ** (-dp) if dp > 0 else Decimal("1")
+        for delta in (ulp, -ulp):
+            new_val = blk["total_val"] + delta
+            addend_pairs = [(v, adp) for _, v, adp, _ in blk["addends"]]
+            res = check_column_sum_ulp(addend_pairs, (new_val, dp), extra_ulp_slack=0)
+            if not res["is_benign_ulp_trap"]:
+                continue
+            mut = copy.deepcopy(rec)
+            r_idx, c_idx = blk["total_row"], blk["col_idx"]
+            mut["rows"][r_idx][c_idx] = format_like_original(mut["rows"][r_idx][c_idx], new_val)
+            if not audit_sec_statement_totals(mut["rows"])["passed"]:
+                continue
+            footnotes = list(mut.get("footnotes", []))
+            note = "Amounts may not sum exactly due to rounding."
+            if not any("rounding" in str(fn).lower() for fn in footnotes):
+                footnotes.append(note)
+            mut["footnotes"] = footnotes
+            mut["has_ulp_rounding_trap"] = True
+            return mut
+    return None
+
+
 def _is_trap_doc(rec: dict[str, object]) -> bool:
     return bool(rec.get("has_ulp_rounding_trap") or rec.get("has_reconciliation_trap") or rec.get("has_itt_pp_trap"))
 
@@ -464,14 +503,29 @@ def build_audit_dataset(
     clean_pmc_pool = [r for r in pmc_rows if r["doc_id"] not in organic_pmc_ids and not mine_pmc_record(r)]
     all_raw = sec_rows + clean_pmc_pool
 
-    # Split traps evenly across CLEAN and PERTURBED candidates instead of exhausting all traps in CLEAN.
-    trap_docs = [r for r in all_raw if _is_trap_doc(r)]
-    std_docs = [r for r in all_raw if not _is_trap_doc(r)]
+    # Split traps and ULP-eligible SEC statements across CLEAN and PERTURBED so both splits have rich traps.
+    ulp_eligible_sec = [
+        r for r in all_raw
+        if r["source"] == "sec_edgar" and not _is_trap_doc(r) and _build_sec_ulp_trap(r, rng) is not None
+    ]
+    ulp_eligible_ids = {r["doc_id"] for r in ulp_eligible_sec}
+    trap_docs = [r for r in all_raw if _is_trap_doc(r) and r["doc_id"] not in ulp_eligible_ids]
+    std_docs = [r for r in all_raw if not _is_trap_doc(r) and r["doc_id"] not in ulp_eligible_ids]
+    rng.shuffle(ulp_eligible_sec)
     rng.shuffle(trap_docs)
     rng.shuffle(std_docs)
 
-    reserved_clean = trap_docs[: len(trap_docs) // 2] + std_docs[: round(len(std_docs) * clean_ratio)]
-    perturb_pool = trap_docs[len(trap_docs) // 2 :] + std_docs[round(len(std_docs) * clean_ratio) :]
+    n_ulp_clean = max(1, min(len(ulp_eligible_sec), round(len(ulp_eligible_sec) * 0.65))) if ulp_eligible_sec else 0
+    reserved_clean = (
+        ulp_eligible_sec[:n_ulp_clean]
+        + trap_docs[: len(trap_docs) // 2]
+        + std_docs[: round(len(std_docs) * clean_ratio)]
+    )
+    perturb_pool = (
+        ulp_eligible_sec[n_ulp_clean:]
+        + trap_docs[len(trap_docs) // 2 :]
+        + std_docs[round(len(std_docs) * clean_ratio) :]
+    )
     rng.shuffle(perturb_pool)
 
     wrapper_idx = 0
@@ -529,11 +583,18 @@ def build_audit_dataset(
     for idx, rec in enumerate(clean_pool):
         if len(clean_items) >= max_clean_allowed:
             break
+        item_rec = rec
+        origin = "clean_trap" if _is_trap_doc(rec) else "clean"
+        if rec["doc_id"] in ulp_eligible_ids and not rec.get("has_ulp_rounding_trap"):
+            ulp_rec = _build_sec_ulp_trap(rec, rng)
+            if ulp_rec is not None:
+                item_rec = ulp_rec
+                origin = "clean_ulp_trap"
         item = _build_audit_item(
-            doc_id=f"{rec['doc_id']}__clean_{idx}",
-            rec=rec,
+            doc_id=f"{item_rec['doc_id']}__clean_{idx}",
+            rec=item_rec,
             wrapper=_next_wrapper(),
-            origin="clean_trap" if _is_trap_doc(rec) else "clean",
+            origin=origin,
             verdict="CLEAN",
             findings=[],
         )

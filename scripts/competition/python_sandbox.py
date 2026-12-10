@@ -2,6 +2,7 @@
 
 import logging
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -234,8 +235,9 @@ def run_python_sandbox(
             "NUMEXPR_NUM_THREADS": "1",
         }
         try:
+            sandbox_py = os.environ.get("HALO_SANDBOX_PYTHON") or sys.executable
             proc = subprocess.run(
-                [sys.executable, "-I", "-c", driver],
+                [sandbox_py, "-I", "-c", driver],
                 input=code.encode("utf-8"),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

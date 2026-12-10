@@ -6,8 +6,6 @@ import json
 import math
 import re
 
-from scipy.optimize import linear_sum_assignment
-
 from scripts.competition.numeric_parsing import extract_nontrivial_numbers, is_nontrivial_number
 
 VALID_VERDICTS = frozenset({"CLEAN", "ERROR_FOUND"})
@@ -243,14 +241,63 @@ def _finding_matches(pred: dict[str, object], gt: dict[str, object]) -> bool:
     return False
 
 
+def _min_cost_assignment(cost: list[list[int]]) -> list[tuple[int, int]]:
+    """Exact minimum-cost bipartite assignment via 1-indexed Hungarian algorithm."""
+    n_rows, n_cols = len(cost), len(cost[0])
+    transposed = n_rows > n_cols
+    mat = [[cost[c][r] for c in range(n_rows)] for r in range(n_cols)] if transposed else cost
+    rows, cols = len(mat), len(mat[0])
+    inf = 10**18
+    u = [0] * (rows + 1)
+    v = [0] * (cols + 1)
+    p = [0] * (cols + 1)
+    way = [0] * (cols + 1)
+    for i in range(1, rows + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (cols + 1)
+        used = [False] * (cols + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = inf
+            j1 = 0
+            for j in range(1, cols + 1):
+                if not used[j]:
+                    cur = mat[i0 - 1][j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(cols + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    pairs = [(p[j] - 1, j - 1) for j in range(1, cols + 1) if p[j] > 0]
+    return [(c, r) for r, c in pairs] if transposed else pairs
+
+
 def _match_findings(pred_findings: list[dict[str, object]], gt_findings: list[dict[str, object]]) -> tuple[int, float]:
-    """Exact maximum-cardinality, maximum-type-match bipartite matching via linear_sum_assignment."""
+    """Exact maximum-cardinality, maximum-type-match bipartite matching."""
     n_pred, n_gt = len(pred_findings), len(gt_findings)
     if n_pred == 0 or n_gt == 0:
         return 0, 0.0
 
-    no_match_cost = 1e9
-    weight_unit = float(n_gt + 2)
+    no_match_cost = 10**6
+    weight_unit = n_gt + 2
     cost = [[no_match_cost for _ in range(n_gt)] for _ in range(n_pred)]
     valid = [[False for _ in range(n_gt)] for _ in range(n_pred)]
     type_matches = [[0 for _ in range(n_gt)] for _ in range(n_pred)]
@@ -263,10 +310,9 @@ def _match_findings(pred_findings: list[dict[str, object]], gt_findings: list[di
                 type_matches[pi][gi] = te
                 cost[pi][gi] = -(weight_unit + te)
 
-    row_ind, col_ind = linear_sum_assignment(cost)
     tp = 0
     exact_types = 0
-    for pi, gi in zip(row_ind, col_ind):
+    for pi, gi in _min_cost_assignment(cost):
         if valid[pi][gi]:
             tp += 1
             exact_types += type_matches[pi][gi]
