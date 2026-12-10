@@ -1,5 +1,6 @@
 """Exact Decimal number parsing, ULP rounding checks, and SEC block scanning."""
 
+import csv
 from decimal import Decimal, InvalidOperation
 import re
 
@@ -22,14 +23,24 @@ COL_N_RE = re.compile(r"\b[Nn]\s*=\s*(\d{1,3}(?:,\d{3})*|\d+)\b")
 N_PCT_CELL_RE = re.compile(r"^(\s*)(\d{1,3}(?:,\d{3})*|\d+)(\s*\(\s*)(\d+(?:\.\d+)?)(\s*%?\s*\)\s*)$")
 
 _TEXT_NUMBER_RE = re.compile(
-    r"[\$€£¥]?\s*\(\s*[-−+]?\s*[\$€£¥]?\s*(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)\s*%?\s*\)"
-    r"|[-−+]?\s*[\$€£¥]?\s*(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|(?<!\d)\.\d+)\s*%?"
+    r"[\$€£¥]?\s*\(\s*[-−+]?\s*[\$€£¥]?\s*(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?\s*%?\s*\)"
+    r"|[-−+]?\s*[\$€£¥]?\s*(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|(?<!\d)\.\d+)(?:[eE][-+]?\d+)?\s*%?"
 )
+
+
+def is_nontrivial_number(val: Decimal) -> bool:
+    """Return True if val is not in TRIVIAL_NUMBERS and not a bare year in 1990..2030."""
+    abs_val = abs(val)
+    if abs_val in TRIVIAL_NUMBERS:
+        return False
+    if val == val.to_integral_value() and _YEAR_MIN <= abs_val <= _YEAR_MAX:
+        return False
+    return True
 
 
 def count_decimal_places(num_str: str) -> int:
     """Return the number of digits after the decimal point in a numeric string."""
-    s = num_str.strip()
+    s = num_str.strip().split("e", 1)[0].split("E", 1)[0]
     return len(s.split(".", 1)[1]) if "." in s else 0
 
 
@@ -60,7 +71,7 @@ def _normalize_numeric_token(raw: str) -> tuple[str, bool] | None:
     elif text.startswith("+"):
         text = text[1:].strip()
     text = text.replace(",", "")
-    if not re.fullmatch(r"(?:\d+(?:\.\d+)?|\.\d+)", text):
+    if not re.fullmatch(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?", text):
         return None
     if text.startswith("."):
         text = f"0{text}"
@@ -75,24 +86,40 @@ def parse_financial_number(raw: str) -> tuple[Decimal, int] | None:
     digits, is_negative = normalized
     try:
         val = Decimal(digits)
-    except InvalidOperation:
+    except (InvalidOperation, ValueError):
         return None
     if is_negative and val != 0:
         val = -val
-    return val, count_decimal_places(digits)
+    dp = max(0, -val.as_tuple().exponent) if ("e" in digits.lower()) else count_decimal_places(digits)
+    return val, dp
 
 
-def extract_nontrivial_numbers(text: str) -> list[Decimal]:
+def _split_csv_lines_for_numbers(text: str) -> str:
+    """Split unquoted CSV rows into space-separated cells so 3-digit columns don't merge."""
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        if line.count(",") >= 2 and ", " not in line and not re.search(r"[\$€£¥]\s*\d", line):
+            try:
+                fields = next(csv.reader([line]))
+                out_lines.append("  ".join(fields))
+                continue
+            except csv.Error:
+                pass
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def extract_nontrivial_numbers(text: str, csv_aware: bool = False) -> list[Decimal]:
     """Return deduplicated non-trivial Decimal values found in text."""
     seen: set[Decimal] = set()
     ordered: list[Decimal] = []
-    for match in _TEXT_NUMBER_RE.finditer(text):
+    cleaned = _split_csv_lines_for_numbers(text) if csv_aware else text
+    for match in _TEXT_NUMBER_RE.finditer(cleaned):
         parsed = parse_financial_number(match.group(0))
         if parsed is None:
             continue
-        val, dp = parsed
-        abs_val = abs(val)
-        if abs_val in TRIVIAL_NUMBERS or (dp == 0 and _YEAR_MIN <= abs_val <= _YEAR_MAX):
+        val, _ = parsed
+        if not is_nontrivial_number(val):
             continue
         norm = val.normalize() if val != 0 else Decimal("0")
         if norm not in seen:
