@@ -1,12 +1,12 @@
 """PubMed Central Open Access (s3://pmc-oa-opendata/) JATS XML clinical trial extractor."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
-from pathlib import Path
 import re
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 import boto3
 from botocore import UNSIGNED
@@ -47,7 +47,7 @@ _STAT_PROSE_RE = re.compile(
 
 
 def resolve_pmc_split(journal_key: str, pub_year: int) -> str | None:
-    """Assign deterministic zero-leakage split by (journal ISSN/title, pub_year)."""
+    """Assign deterministic zero-leakage split by (journal key from resolve_journal_key, pub_year)."""
     bucket = zlib.crc32(journal_key.encode("utf-8")) % 5
     if bucket == 0 and pub_year >= 2025:
         return "test"
@@ -232,15 +232,16 @@ def _extract_pub_year(root: etree._Element, citation: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _extract_journal_issn(root: etree._Element, journal_title: str) -> str:
-    for ptype in ("epub", "ppub"):
-        val = root.findtext(f".//journal-meta/issn[@pub-type='{ptype}']")
-        if val and val.strip():
-            return val.strip()
-    any_issn = root.findtext(".//journal-meta/issn")
-    if any_issn and any_issn.strip():
-        return any_issn.strip()
-    return f"title:{journal_title.lower()}"
+def resolve_journal_key(root: etree._Element, journal_title: str) -> tuple[str, list[str]]:
+    """Return (era-stable journal split key, sorted ISSNs): the NLM title abbreviation, else the lowest ISSN, else the
+    title. JATS tags ISSNs with ``pub-type`` or ``publication-format`` by era, so a single tagged ISSN is not stable."""
+    issns = sorted({(el.text or "").strip().upper() for el in root.findall(".//journal-meta/issn") if (el.text or "").strip()})
+    nlm_ta = (root.findtext(".//journal-meta/journal-id[@journal-id-type='nlm-ta']") or "").strip()
+    if nlm_ta:
+        return f"nlm:{nlm_ta.lower()}", issns
+    if issns:
+        return f"issn:{issns[0]}", issns
+    return f"title:{journal_title.lower()}", issns
 
 
 def _render_plain_pmc(title: str, tables: list[dict[str, object]], prose: str) -> str:
@@ -309,8 +310,8 @@ def _fetch_and_parse_article(s3_client, meta_key: str, target_split: str) -> dic
         return None
 
     journal_title = (root.findtext(".//journal-meta/journal-title-group/journal-title") or "").strip()
-    journal_issn = _extract_journal_issn(root, journal_title)
-    split = resolve_pmc_split(journal_issn, pub_year)
+    journal_key, journal_issns = resolve_journal_key(root, journal_title)
+    split = resolve_pmc_split(journal_key, pub_year)
     if split != target_split:
         return None
 
@@ -351,7 +352,9 @@ def _fetch_and_parse_article(s3_client, meta_key: str, target_split: str) -> dic
         "pmcid": pmcid,
         "pmid": str(pmid_raw) if pmid_raw is not None else "",
         "doi": str(meta.get("doi") or ""),
-        "journal_issn": journal_issn,
+        "journal_issn": journal_issns[0] if journal_issns else "",
+        "journal_issns": journal_issns,
+        "journal_key": journal_key,
         "journal_title": journal_title,
         "pub_year": pub_year,
         "title": title,

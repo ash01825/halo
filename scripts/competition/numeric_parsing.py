@@ -1,8 +1,8 @@
 """Exact Decimal number parsing, ULP rounding checks, and SEC block scanning."""
 
 import csv
-from decimal import Decimal, InvalidOperation
 import re
+from decimal import Decimal, InvalidOperation
 
 TRIVIAL_NUMBERS = frozenset({Decimal("0"), Decimal("1"), Decimal("2"), Decimal("10"), Decimal("100")})
 _YEAR_MIN = Decimal("1990")
@@ -208,7 +208,7 @@ def audit_sec_statement_totals(rows: list[list[str]]) -> dict[str, object]:
                         for consumed_n, cands in candidates
                     ]
                     consumed_n, best_cands, best = min(results, key=lambda item: Decimal(item[2]["abs_diff"]))
-                    checks.append({"col": col_idx, "label": label, **best})
+                    checks.append({"row": r_idx, "col": col_idx, "label": label, **best})
                     if not best["is_rounding_consistent"]:
                         passed = False
                     else:
@@ -240,5 +240,6 @@ def audit_sec_statement_totals(rows: list[list[str]]) -> dict[str, object]:
         "num_checks": len(checks),
         "has_ulp_rounding_trap": any_ulp_trap,
         "checks": checks[:12],
+        "failed_checks": [c for c in checks if not c["is_rounding_consistent"]],
         "verified_blocks": verified_blocks,
     }

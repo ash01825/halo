@@ -24,7 +24,6 @@ ALLOWED_MODULES = frozenset(
         "math",
         "numbers",
         "numpy",
-        "operator",
         "pandas",
         "re",
         "scipy",
@@ -58,31 +57,65 @@ _BLOCKED_ATTRS = frozenset(
         "ag_code",
         "ag_frame",
         "attrgetter",
+        "cell_contents",
+        "computation",
+        "eval",
+        "f2py",
+        "query",
+        "register",
+        "singledispatch",
+        "singledispatchmethod",
+        "stylesheet",
+        "to_feather",
+        "to_hdf",
+        "to_xml",
+        "read_html",
+        "read_xml",
+        "to_orc",
+        "to_parquet",
+        "to_sql",
+        "read_feather",
+        "read_hdf",
+        "read_orc",
+        "read_parquet",
+        "read_sql",
         "cr_code",
         "cr_frame",
         "f_back",
         "f_builtins",
         "f_globals",
         "f_locals",
+        "ForwardRef",
+        "inspect",
+        "Formatter",
         "func_code",
         "func_globals",
         "gi_code",
         "gi_frame",
+        "get_field",
+        "getattr_static",
+        "getmembers",
+        "get_type_hints",
+        "methodcaller",
         "os",
         "sys",
         "tb_frame",
         "tb_next",
+        "vformat",
     }
 )
 _BLOCKED_CALL_NAMES = frozenset(
     {"__import__", "breakpoint", "compile", "delattr", "eval", "exec", "globals", "input", "locals", "open", "setattr", "vars"}
 )
 
-# Executed inside `python -I` in an empty temp dir; CPython sys.addaudithook blocks file writes, host reads,
-# subprocesses, sockets, and frame inspection even if AST/builtin guards were somehow reached.
+# Executed inside `python -I` in an empty temp dir; CPython sys.addaudithook refuses process, network and filesystem
+# mutation at every import depth, so it holds even if AST/builtin guards are bypassed. Import depth (kept in a closure)
+# only relaxes frame inspection and directory scans that library imports need. This is defense in depth, not OS
+# isolation: run untrusted rollouts in a container without network.
 _SANDBOX_DRIVER = r"""
 import ast
 import builtins
+import gc
 import io
 import os
 import re
@@ -95,6 +128,8 @@ ALLOWED_MODULES = {allowed_modules!r}
 BLOCKED_ATTRS = {blocked_attrs!r}
 BLOCKED_NAMES = {blocked_names!r}
 CPU_SEC = {cpu_sec!r}
+SAFE_DUNDERS = frozenset({{"__name__", "__qualname__", "__doc__"}})
+SAFE_PRIVATE = frozenset({{"_asdict", "_replace", "_fields", "_make"}})
 
 try:
     resource.setrlimit(resource.RLIMIT_CPU, (CPU_SEC, CPU_SEC))
@@ -123,9 +158,20 @@ for node in ast.walk(tree):
         top = node.module.split(".", 1)[0]
         if top not in ALLOWED_MODULES:
             raise ImportError(f"Blocked import: {{top}}")
-    elif isinstance(node, ast.Attribute) and node.attr in BLOCKED_ATTRS:
+        for alias in node.names:
+            if alias.name == "*" or alias.name in BLOCKED_ATTRS or alias.name in BLOCKED_NAMES or alias.name.startswith("__"):
+                raise PermissionError(f"Blocked import name: {{alias.name}}")
+    elif isinstance(node, ast.Attribute) and (
+        node.attr in BLOCKED_ATTRS or (node.attr.startswith("__") and node.attr not in SAFE_DUNDERS)
+    ):
         raise PermissionError(f"Blocked attribute: {{node.attr}}")
-    elif isinstance(node, ast.Name) and node.id in BLOCKED_NAMES:
+    elif isinstance(node, ast.MatchClass):
+        # Class patterns read attributes by name (keywords, or ``__match_args__``) with the real getattr, outside the
+        # attribute guard, and the pattern's class name can be rebound; mapping and sequence patterns stay allowed.
+        raise PermissionError("Class patterns are blocked in sandbox")
+    elif isinstance(node, ast.Name) and node.id == "__match_args__":
+        raise PermissionError("Blocked builtin: __match_args__")
+    elif isinstance(node, ast.Name) and (node.id in BLOCKED_NAMES or node.id == "__sg__"):
         raise PermissionError(f"Blocked builtin: {{node.id}}")
     elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("format", "format_map"):
         if node.func.attr == "format_map" or not (isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)):
@@ -139,64 +185,175 @@ for node in ast.walk(tree):
                     if tok and (tok in BLOCKED_ATTRS or tok.startswith("__")):
                         raise PermissionError(f"Blocked attribute inside str.format field: {{tok}}")
 
+# Route every attribute read through __sg__, which checks the name and the object it yields.
+class _GuardAttributeLoads(ast.NodeTransformer):
+
+    def visit_Attribute(self, node):
+        self.generic_visit(node)
+        if not isinstance(node.ctx, ast.Load):
+            return node
+        return ast.copy_location(
+            ast.Call(func=ast.Name(id="__sg__", ctx=ast.Load()), args=[node.value, ast.Constant(node.attr)], keywords=[]),
+            node,
+        )
+
+
+tree = ast.fix_missing_locations(_GuardAttributeLoads().visit(tree))
 compiled = compile(tree, "<audit_python>", "exec")
 safe_io = types.ModuleType("io")
 safe_io.StringIO = io.StringIO
 safe_io.BytesIO = io.BytesIO
 
 safe_builtins = {{k: v for k, v in vars(builtins).items() if k not in BLOCKED_NAMES}}
-real_import = builtins.__import__
 real_getattr = builtins.getattr
+# Objects whose module is one of these give process, filesystem or interpreter control; no attribute path may yield
+# them, nor a module object outside ALLOWED_MODULES (e.g. ``re.enum.bltns``, ``numpy.f2py.subprocess``).
+DENIED_OBJECT_MODULES = frozenset({{
+    "os", "posix", "nt", "posixpath", "ntpath", "subprocess", "_posixsubprocess", "shutil", "socket", "_socket", "ssl",
+    "ctypes", "_ctypes", "sys", "importlib", "_imp", "inspect", "pathlib", "tempfile", "glob", "pty", "signal",
+    "multiprocessing", "_multiprocessing", "threading", "_thread", "mmap", "fcntl", "resource", "gc", "code", "codeop",
+    "runpy", "pickle", "_pickle", "marshal", "zipimport", "urllib", "http", "ftplib", "smtplib", "webbrowser",
+}})
+DENIED_OBJECT_IDS = frozenset(
+    id(real_getattr(builtins, name))
+    for name in ("exec", "eval", "compile", "open", "__import__", "getattr", "setattr", "delattr", "vars", "globals", "locals", "breakpoint", "input")
+) | {{id(io.open), id(real_getattr(io, "open_code"))}}
+
+def _guard_value(name, value):
+    if isinstance(value, types.ModuleType):
+        if value is not safe_io and str(real_getattr(value, "__name__", "")).split(".", 1)[0] not in ALLOWED_MODULES:
+            raise PermissionError(f"Blocked module via attribute: {{name}}")
+        return value
+    if id(value) in DENIED_OBJECT_IDS:
+        raise PermissionError(f"Blocked object via attribute: {{name}}")
+    try:
+        owner = real_getattr(value, "__module__", None)
+    except Exception:
+        owner = None
+    if isinstance(owner, str) and owner.split(".", 1)[0] in DENIED_OBJECT_MODULES:
+        raise PermissionError(f"Blocked object via attribute: {{name}} ({{owner}})")
+    return value
+
+def _is_user_object(obj):
+    owner = obj if isinstance(obj, type) else type(obj)
+    return real_getattr(owner, "__module__", None) == "__audit_main__"
 
 def _safe_getattr(obj, name, *default):
-    if isinstance(name, str) and (name in BLOCKED_ATTRS or name.startswith("__")):
-        raise PermissionError(f"Blocked getattr: {{name}}")
-    return real_getattr(obj, name, *default)
+    if isinstance(name, str):
+        private = name.startswith("_") and name not in SAFE_DUNDERS and name not in SAFE_PRIVATE
+        if name in BLOCKED_ATTRS or (private and not (_is_user_object(obj) and not name.startswith("__"))):
+            raise PermissionError(f"Blocked getattr: {{name}}")
+    return _guard_value(name, real_getattr(obj, name, *default))
 
-def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-    global import_depth
-    if globals is None or globals.get("__name__") == "__audit_main__":
-        top = name.split(".", 1)[0]
-        if level != 0 or top not in ALLOWED_MODULES:
-            raise ImportError(f"Blocked import: {{name}}")
-        if top == "io":
-            return safe_io
-    import_depth += 1
-    try:
-        return real_import(name, globals, locals, fromlist, level)
-    finally:
-        import_depth -= 1
-
-safe_builtins["__import__"] = _guarded_import
-safe_builtins["getattr"] = _safe_getattr
-exec_globals = {{"__name__": "__audit_main__", "__builtins__": safe_builtins}}
-
+import site
+import sysconfig
 _raw_prefixes = [p for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix, getattr(sys, "_stdlib_dir", "")) if p]
-ALLOWED_READ_PREFIXES = tuple({{p for base in _raw_prefixes for p in (base, os.path.realpath(base))}})
-BLOCKED_AUDIT_EVENTS = frozenset({{
-    "ctypes.dlopen", "ctypes.dlsym", "os.exec", "os.posix_spawn", "os.remove", "os.rename",
-    "os.rmdir", "os.spawn", "os.system", "os.unlink", "pty.spawn", "shutil.rmtree",
-    "socket.__new__", "socket.bind", "socket.connect", "socket.getaddrinfo",
-    "subprocess.Popen", "sys._getframe", "webbrowser.open",
+_raw_prefixes += [p for p in (*site.getsitepackages(), *sysconfig.get_paths().values()) if p]
+ALLOWED_READ_PREFIXES = tuple(
+    {{os.path.join(p, "") for base in _raw_prefixes for p in (base, os.path.realpath(base))}}
+    | {{"/usr/share/zoneinfo/", "/etc/localtime", "/dev/null", "/dev/urandom"}}
+)
+
+def _is_allowed_path(path):
+    # normpath folds "..", so "<prefix>/../../etc/hosts" is judged by where it really points.
+    return os.path.normpath(os.path.join(os.getcwd(), os.fsdecode(path))).startswith(ALLOWED_READ_PREFIXES)
+
+# Refused at every import depth: a __del__ finalizer can run user code inside a library import.
+ALWAYS_BLOCKED_EVENTS = frozenset({{
+    "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty", "os.kill", "os.killpg",
+    "os.remove", "os.unlink", "os.rename", "os.rmdir", "os.mkdir", "os.truncate", "os.chmod", "os.chown",
+    "os.chflags", "os.lchflags", "os.symlink", "os.link", "os.utime", "os.setxattr",
+    "os.removexattr", "os.chdir", "os.startfile", "pty.spawn", "subprocess.Popen", "shutil.rmtree", "shutil.copyfile",
+    "shutil.copytree", "shutil.move", "shutil.chown", "webbrowser.open", "ctypes.call_function", "ctypes.dlsym",
+    "ctypes.addressof", "ctypes.string_at", "ctypes.wstring_at", "ctypes.cdata", "ctypes.cdata/buffer",
+    "ctypes.set_errno", "ctypes.get_errno", "ctypes.PyObj_FromPtr", "pickle.find_class",
 }})
-in_user_exec = False
-import_depth = 0
+ALWAYS_BLOCKED_PREFIXES = ("socket.", "ftplib.", "smtplib.", "http.client.", "urllib.Request", "sqlite3.", "winreg.")
+# Refused at every depth: user code can run inside a library import (finalizers fire when an import drops the last
+# reference to a user object), so no event is relaxed by import state. Allowed modules are imported before the hook.
+USER_BLOCKED_EVENTS = frozenset({{
+    "sys._getframe", "sys._current_frames", "glob.glob", "ctypes.dlopen",
+}})
+COMPILE_DENIED_ATTRS = frozenset({{
+    "f2py", "os", "_os", "posix", "subprocess", "_posixsubprocess", "fork_exec", "mkfifo", "mknod", "system", "popen",
+    "spawn", "execv", "execve", "testing", "modules", "builtins", "bltns",
+}})
+# CPython audits these getters; refusing them keeps every frame (and the driver's globals) out of user reach.
+BLOCKED_GETATTR_AUDITS = frozenset({{"tb_frame", "gi_frame", "cr_frame", "ag_frame"}})
 
-def _audit_hook(event, args):
-    if not in_user_exec or import_depth > 0:
-        return
-    if event in BLOCKED_AUDIT_EVENTS:
-        raise PermissionError(f"Blocked sandbox action: {{event}}")
-    if event == "open":
-        path = args[0] if args else None
-        mode = str(args[1]) if len(args) > 1 and args[1] is not None else "r"
-        if any(flag in mode for flag in ("w", "a", "x", "+")) or not isinstance(path, str):
-            raise PermissionError("File write/fd open blocked in sandbox")
-        if not (path.startswith(ALLOWED_READ_PREFIXES) or "/site-packages/" in path):
-            raise PermissionError(f"Host file read blocked: {{path}}")
+def _build_guards(real_import):
+    def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if globals is None or globals.get("__name__") == "__audit_main__":
+            top = name.split(".", 1)[0]
+            if level != 0 or top not in ALLOWED_MODULES:
+                raise ImportError(f"Blocked import: {{name}}")
+            if top == "io":
+                return safe_io
+            for item in fromlist or ():
+                if item in BLOCKED_ATTRS or item in BLOCKED_NAMES or item.startswith("__"):
+                    raise PermissionError(f"Blocked import name: {{item}}")
+        module = real_import(name, globals, locals, fromlist, level)
+        if globals is None or globals.get("__name__") == "__audit_main__":
+            for item in fromlist or ():
+                _guard_value(item, real_getattr(module, item, None))
+        return module
 
-sys.addaudithook(_audit_hook)
-in_user_exec = True
+    def audit_hook(event, args):
+        if event in ALWAYS_BLOCKED_EVENTS or event in USER_BLOCKED_EVENTS or event.startswith(ALWAYS_BLOCKED_PREFIXES):
+            raise PermissionError(f"Blocked sandbox action: {{event}}")
+        if event in ("os.listdir", "os.scandir"):
+            path = args[0] if args and isinstance(args[0], (str, bytes)) else "."
+            if not _is_allowed_path(path):
+                raise PermissionError(f"Host directory scan blocked: {{path}}")
+        elif event == "compile" and args and isinstance(args[0], (str, bytes)):
+            # Library code evaluating a user-supplied string (annotations, expressions) bypasses the AST rewrite.
+            try:
+                names = {{n.attr for n in ast.walk(ast.parse(args[0])) if isinstance(n, ast.Attribute)}}
+            except (SyntaxError, ValueError, MemoryError, RecursionError):
+                names = set()
+            if names & COMPILE_DENIED_ATTRS:
+                raise PermissionError(f"Blocked sandbox action: compile of {{sorted(names & COMPILE_DENIED_ATTRS)}}")
+        elif event == "object.__getattr__" and len(args) > 1 and args[1] in BLOCKED_GETATTR_AUDITS:
+            raise PermissionError(f"Blocked sandbox attribute: {{args[1]}}")
+        elif event == "open":
+            path = args[0] if args else None
+            mode = str(args[1]) if len(args) > 1 and args[1] is not None else "r"
+            flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+            if any(flag in mode for flag in ("w", "a", "x", "+")) or flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+                raise PermissionError("File write blocked in sandbox")
+            if isinstance(path, (str, bytes)) and not _is_allowed_path(path):
+                raise PermissionError(f"Host file read blocked: {{path}}")
+            if not isinstance(path, (str, bytes)):
+                raise PermissionError("File descriptor open blocked in sandbox")
+
+    return guarded_import, audit_hook
+
+import importlib
+# Native writers open files in C++, which raises no audit event; pandas treats a None module as not installed.
+for _native in (
+    "pyarrow", "fastparquet", "tables", "h5py", "sqlalchemy", "pyreadstat", "xlsxwriter", "openpyxl", "lxml", "bs4",
+    "html5lib", "odf", "pyxlsb", "xlrd", "zstandard", "lz4", "brotli", "snappy",
+):
+    sys.modules[_native] = None
+for _node in ast.walk(tree):
+    _names = []
+    if isinstance(_node, ast.Import):
+        _names = [a.name for a in _node.names]
+    elif isinstance(_node, ast.ImportFrom) and _node.module:
+        _names = [_node.module] + [f"{{_node.module}}.{{a.name}}" for a in _node.names]
+    for _name in _names:
+        try:
+            importlib.import_module(_name)
+        except Exception:
+            pass
+safe_builtins["__import__"], _hook = _build_guards(builtins.__import__)
+safe_builtins["getattr"] = _safe_getattr
+safe_builtins["__sg__"] = _safe_getattr
+exec_globals = {{"__name__": "__audit_main__", "__builtins__": safe_builtins}}
+sys.addaudithook(_hook)
+del _hook, _build_guards
+# Cyclic GC would run user __del__ finalizers inside library imports, where the audit hook is relaxed.
+gc.disable()
 exec(compiled, exec_globals)
 """
 

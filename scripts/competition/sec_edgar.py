@@ -1,18 +1,17 @@
 """SEC EDGAR 10-K/10-Q statement extractor with Decimal ULP pre-screening."""
 
 import argparse
-from decimal import Decimal
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import time
 import xml.etree.ElementTree as ET
 import zlib
+from pathlib import Path
 
-from bs4 import BeautifulSoup, Tag
 import requests
+from bs4 import BeautifulSoup, Tag
 
 from scripts.competition.numeric_parsing import (
     audit_sec_statement_totals,
@@ -53,14 +52,16 @@ def resolve_user_agent(cli_user_agent: str | None) -> str:
     return ua
 
 
+def is_test_cik(cik: str) -> bool:
+    """Whether a CIK hashes into the held-out test bucket (1 in 5 CIKs)."""
+    return zlib.crc32(cik.encode("utf-8")) % 5 == 0
+
+
 def resolve_sec_split(cik: str, filing_year: int) -> str | None:
     """Assign deterministic zero-leakage split by (CIK, filing_year)."""
-    bucket = zlib.crc32(cik.encode("utf-8")) % 5
-    if bucket == 0 and filing_year >= 2025:
-        return "test"
-    if bucket != 0 and filing_year in (2022, 2023, 2024):
-        return "train_val"
-    return None
+    if is_test_cik(cik):
+        return "test" if filing_year >= 2025 else None
+    return "train_val" if filing_year in (2022, 2023, 2024) else None
 
 
 class _RateLimitedSecClient:
@@ -241,6 +242,7 @@ def extract_sec_statements(
 
     try:
         processed_ciks = 0
+        seen_ciks: set[str] = set()
         for comp in companies:
             if processed_ciks >= max_ciks:
                 break
@@ -248,10 +250,14 @@ def extract_sec_statements(
                 break
             cik_num = int(comp["cik_str"])
             cik = f"{cik_num:010d}"
+            # company_tickers.json lists one entry per ticker, so multi-class issuers repeat a CIK.
+            if cik in seen_ciks:
+                continue
+            seen_ciks.add(cik)
             company_name = str(comp.get("title", "")).strip()
 
             # Pre-route by CIK bucket so we don't fetch submissions for full splits.
-            cik_bucket_split = "test" if (zlib.crc32(cik.encode("utf-8")) % 5 == 0) else "train_val"
+            cik_bucket_split = "test" if is_test_cik(cik) else "train_val"
             if cik_bucket_split not in writers or counts[cik_bucket_split] >= max_docs_per_split:
                 continue
 

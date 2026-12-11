@@ -1,11 +1,11 @@
 """GSM8K and IFEval strict retention evaluator against an OpenAI-compatible vLLM endpoint."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
-from pathlib import Path
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 from openai import OpenAI
 
@@ -181,7 +181,7 @@ def _query_completion(
     model: str,
     prompt: str,
     seed: int,
-    max_tokens: int = 8192,
+    max_tokens: int = 16384,
 ) -> tuple[str | None, str]:
     try:
         resp = client.chat.completions.create(
@@ -219,7 +219,7 @@ def eval_gsm8k(
     seed: int,
     max_items: int = 200,
     concurrency: int = 8,
-    max_tokens: int = 8192,
+    max_tokens: int = 16384,
     jsonl_path: Path | None = None,
 ) -> dict[str, object]:
     """Evaluate exact numeric accuracy on openai/gsm8k test split."""
@@ -259,7 +259,7 @@ def eval_ifeval(
     seed: int,
     max_items: int = 200,
     concurrency: int = 8,
-    max_tokens: int = 8192,
+    max_tokens: int = 16384,
     jsonl_path: Path | None = None,
 ) -> dict[str, object]:
     """Evaluate strict prompt-level and instruction-level accuracy on google/IFEval."""
@@ -302,7 +302,7 @@ def run_retention_eval(
     seed: int = 42,
     max_items: int = 200,
     concurrency: int = 8,
-    max_tokens: int = 8192,
+    max_tokens: int = 16384,
     gsm8k_jsonl: Path | None = None,
     ifeval_jsonl: Path | None = None,
     out_json: Path | None = None,
@@ -342,7 +342,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-items", type=int, default=200)
     parser.add_argument("--concurrency", type=int, default=8)
-    parser.add_argument("--max-tokens", type=int, default=8192)
+    parser.add_argument("--max-tokens", type=int, default=16384)
     parser.add_argument("--gsm8k-jsonl", type=Path, default=None)
     parser.add_argument("--ifeval-jsonl", type=Path, default=None)
     parser.add_argument("--out-json", type=Path, default=None)

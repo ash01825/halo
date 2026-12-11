@@ -1,14 +1,15 @@
 """Modal runner for Halo<->vLLM token-ID parity and Nemotron-3.5-Lightning H200 evals."""
 
+import copy
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import modal
 
@@ -121,7 +122,7 @@ def prepare_eval_and_parity(mode: str, model_id: str, dataset_repo: str) -> dict
             )
             rendered = render_chat_template(
                 tokenizer,
-                row["messages"],
+                copy.deepcopy(row["messages"]),
                 add_generation_prompt=True,
                 **kwargs,
             )
@@ -132,7 +133,7 @@ def prepare_eval_and_parity(mode: str, model_id: str, dataset_repo: str) -> dict
                 truncation=False,
                 padding=False,
             )
-            halo_parity.append({"id": row["id"], "halo_token_ids": list(encoded["input_ids"])})
+            halo_parity.append({"id": row["id"], "kind": row["kind"], "halo_token_ids": list(encoded["input_ids"])})
         parity_path = eval_dir / "parity_payload.json"
         parity_path.write_text(json.dumps({"parity_rows": parity_rows, "halo_parity": halo_parity}), encoding="utf-8")
         out["parity_count"] = len(halo_parity)
@@ -199,11 +200,7 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
         if not ready:
             raise TimeoutError("Timed out waiting for vLLM /health after 900s")
 
-        eval_env = {
-            **os.environ,
-            "HALO_SANDBOX_PYTHON": "/opt/sandbox_venv/bin/python",
-            "PYTHONPATH": f"/opt/halo_eval:{os.environ.get('PYTHONPATH', '')}",
-        }
+        eval_env = {**os.environ, "PYTHONPATH": f"/opt/halo_eval:{os.environ.get('PYTHONPATH', '')}"}
         results: dict[str, object] = {"mode": mode, "model_id": model_id, "seed": seed}
 
         if mode == "parity_smoke":
@@ -213,7 +210,7 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
             halo_parity = parity_payload["halo_parity"]
             assert parity_rows and halo_parity
             parity_report = []
-            for row, halo_item in zip(parity_rows, halo_parity):
+            for row, halo_item in zip(parity_rows, halo_parity, strict=True):
                 assert row["id"] == halo_item["id"]
                 req_payload = json.dumps(
                     {
@@ -235,6 +232,7 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
                 parity_report.append(
                     {
                         "id": row["id"],
+                        "kind": row["kind"],
                         "vllm_len": len(vllm_tokens),
                         "halo_len": len(halo_tokens),
                         "token_diff": diff_count,
@@ -273,7 +271,7 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
                     "--concurrency",
                     "5",
                     "--max-tokens",
-                    "8192",
+                    "16384",
                     "--out-json",
                     str(smoke_json),
                 ],
@@ -307,7 +305,7 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
                     "--concurrency",
                     "16",
                     "--max-tokens",
-                    "8192",
+                    "16384",
                     "--out-json",
                     str(audit_json),
                 ],
@@ -331,7 +329,7 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
                     "--concurrency",
                     "16",
                     "--max-tokens",
-                    "8192",
+                    "16384",
                     "--gsm8k-jsonl",
                     "/mnt/halo/evals/gsm8k_test200.jsonl",
                     "--ifeval-jsonl",

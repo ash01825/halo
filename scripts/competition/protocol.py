@@ -1,4 +1,4 @@
-"""2-turn Python TIR prompt protocol, OpenAI tool schema, and parity row builder."""
+"""2-turn Python TIR protocol: prompts, tool schema, and the one message builder eval and SFT trajectories share."""
 
 import json
 import re
@@ -21,6 +21,8 @@ TURN2_INSTRUCTION = (
     "Based solely on the document above and the exact Python stdout observed, output a concise explanation "
     "followed by the final fenced ```json``` verdict object."
 )
+RETRY_INSTRUCTION_NATIVE = "Your Python script failed. Fix the error and re-run `run_python` once."
+RETRY_INSTRUCTION_TEXT = "Your Python script failed. Output a corrected ```python``` script."
 
 RUN_PYTHON_TOOL = {
     "type": "function",
@@ -39,12 +41,28 @@ RUN_PYTHON_TOOL = {
         },
     },
 }
+TOOLS_JSON = json.dumps([RUN_PYTHON_TOOL])
+
+MISSING_CODE_RESULT = {
+    "stdout": "",
+    "stderr": "run_python requires a non-empty string `code` argument; no code was executed.",
+    "exit_code": 1,
+    "timed_out": False,
+    "elapsed_ms": 0.0,
+}
+_EXTRA_CALL_RESULT = {
+    "stdout": "",
+    "stderr": "Only one run_python call per turn is executed; this call was skipped.",
+    "exit_code": 1,
+    "timed_out": False,
+    "elapsed_ms": 0.0,
+}
 
 _PYTHON_FENCE_RE = re.compile(r"```python\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _XML_PARAM_CODE_RE = re.compile(r"<parameter=code>\s*(.*?)\s*</parameter>", re.DOTALL | re.IGNORECASE)
 
 
-def build_turn1_messages(document_text: str) -> list[dict[str, str]]:
+def build_turn1_messages(document_text: str) -> list[dict[str, object]]:
     """Construct Turn-1 system + user messages for an audit document."""
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -52,18 +70,91 @@ def build_turn1_messages(document_text: str) -> list[dict[str, str]]:
     ]
 
 
+def format_exec_output(exec_result: dict[str, object]) -> str:
+    """Render a sandbox result as the tool-turn text the model reads."""
+    stdout = str(exec_result.get("stdout") or "").strip()
+    stderr = str(exec_result.get("stderr") or "").strip()
+    parts = [f"exit_code={exec_result.get('exit_code')}"]
+    if stdout:
+        parts.append(f"stdout:\n{stdout}")
+    if stderr:
+        parts.append(f"stderr:\n{stderr}")
+    return "\n".join(parts)
+
+
+def append_user_turn(messages: list[dict[str, object]], content: str) -> None:
+    """Append a user turn, merging into a trailing user turn (non-native tool output) so roles keep alternating."""
+    if messages and messages[-1].get("role") == "user":
+        messages[-1]["content"] = f"{messages[-1]['content']}\n\n{content}"
+    else:
+        messages.append({"role": "user", "content": content})
+
+
+def assistant_message(content: str | None, tool_calls: list[dict[str, object]] | None = None) -> dict[str, object]:
+    """An assistant history turn: its visible content and, for a native call, wire-form tool calls."""
+    out: dict[str, object] = {"role": "assistant", "content": content or ""}
+    if tool_calls:
+        out["tool_calls"] = tool_calls
+    return out
+
+
+def append_tool_exchange(
+    messages: list[dict[str, object]],
+    assistant: dict[str, object],
+    exec_result: dict[str, object],
+    tool_call_id: str | None,
+) -> None:
+    """Append the assistant turn and its tool result: a ``tool`` turn per native call (the executed one gets the
+    sandbox output, any other call an error), else a user turn carrying the output of fenced code."""
+    messages.append(assistant)
+    calls = assistant.get("tool_calls") or []
+    if not calls:
+        append_user_turn(messages, f"Python execution result:\n{format_exec_output(exec_result)}")
+        return
+    executed_id = tool_call_id if tool_call_id is not None else calls[0]["id"]
+    for call in calls:
+        result = exec_result if call["id"] == executed_id else _EXTRA_CALL_RESULT
+        messages.append({"role": "tool", "tool_call_id": call["id"], "content": format_exec_output(result)})
+
+
+def append_retry_instruction(messages: list[dict[str, object]], is_native: bool) -> None:
+    """Ask once for a corrected script after a failed run (the bounded Turn-1b retry)."""
+    append_user_turn(messages, RETRY_INSTRUCTION_NATIVE if is_native else RETRY_INSTRUCTION_TEXT)
+
+
+def append_turn2_instruction(messages: list[dict[str, object]]) -> None:
+    """Ask for the final adjudication after the tool output."""
+    append_user_turn(messages, TURN2_INSTRUCTION)
+
+
+def build_sft_row(messages: list[dict[str, object]], final_answer: str) -> dict[str, object]:
+    """A Stage-1 SFT row from the exact message list the evaluator sent at Turn 2, plus the final answer."""
+    return {"messages": [*messages, assistant_message(final_answer)], "tools": TOOLS_JSON}
+
+
 def build_parity_rows(items: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Build Halo-compatible (messages + tools JSON string) rows for vLLM<->Halo token parity."""
-    tools_json = json.dumps([RUN_PYTHON_TOOL])
+    """vLLM<->Halo token-parity rows: each item's Turn-1 prompt, plus multi-turn Turn-2 prompts built by the shared
+    builders for the first items (native success, failed run + retry, and an extra Turn-2 call)."""
     rows: list[dict[str, object]] = []
     for item in items:
-        rows.append(
-            {
-                "id": item["id"],
-                "messages": build_turn1_messages(str(item["document_text"])),
-                "tools": tools_json,
-            }
-        )
+        rows.append({"id": item["id"], "kind": "turn1", "messages": build_turn1_messages(str(item["document_text"])), "tools": TOOLS_JSON})
+
+    def call(call_id: str, code: str) -> list[dict[str, object]]:
+        return [{"id": call_id, "type": "function", "function": {"name": "run_python", "arguments": json.dumps({"code": code})}}]
+
+    ok_code = 'from decimal import Decimal\nprint(Decimal("14.2") + Decimal("15.3"))'
+    ok_result = {"stdout": "29.5\n", "stderr": "", "exit_code": 0}
+    bad_result = {"stdout": "", "stderr": "Traceback (most recent call last):\nNameError: name 'Decmal' is not defined", "exit_code": 1}
+    for idx, item in enumerate(items[:3]):
+        messages = build_turn1_messages(str(item["document_text"]))
+        if idx == 1:
+            append_tool_exchange(messages, assistant_message("", call("call_a", "print(Decmal('1'))")), bad_result, "call_a")
+            append_retry_instruction(messages, is_native=True)
+        append_tool_exchange(messages, assistant_message("", call("call_b", ok_code)), ok_result, "call_b")
+        append_turn2_instruction(messages)
+        if idx == 2:
+            append_tool_exchange(messages, assistant_message("", call("call_c", ok_code)), ok_result, "call_c")
+        rows.append({"id": f"{item['id']}__multiturn", "kind": "multiturn", "messages": messages, "tools": TOOLS_JSON})
     return rows
 
 

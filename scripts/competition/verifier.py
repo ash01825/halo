@@ -1,10 +1,10 @@
 """AST numeric-grounding gate, JSON schema validator, and deterministic verifier."""
 
 import ast
-from decimal import Decimal, InvalidOperation
 import json
 import math
 import re
+from decimal import Decimal, InvalidOperation
 
 from scripts.competition.numeric_parsing import extract_nontrivial_numbers, is_nontrivial_number
 
@@ -35,51 +35,46 @@ def _is_finite_number(val: object) -> bool:
         return False
 
 
-def parse_verdict_json(response_text: str) -> dict[str, object] | None:
-    """Extract and validate the strict Turn-2 JSON verdict against IDEA.md schema."""
+def parse_verdict_json(response_text: str) -> tuple[dict[str, object] | None, str]:
+    """Extract and validate the strict Turn-2 JSON verdict; return (verdict or None, failure reason or "ok")."""
     if not response_text or not response_text.strip():
-        return None
+        return None, "empty_response"
 
     matches = _FENCED_JSON_RE.findall(response_text)
-    raw_candidates = [matches[-1]] if matches else [response_text.strip()]
-    parsed = None
-    for raw in raw_candidates:
-        try:
-            obj = json.loads(raw)
-            if isinstance(obj, dict):
-                parsed = obj
-                break
-        except json.JSONDecodeError:
-            continue
-    if parsed is None:
-        return None
+    raw = matches[-1] if matches else response_text.strip()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, "invalid_json" if matches else "no_fenced_json"
+    if not isinstance(parsed, dict):
+        return None, "json_not_object"
 
     verdict = parsed.get("verdict")
     findings = parsed.get("findings")
-    if verdict not in VALID_VERDICTS or not isinstance(findings, list):
-        return None
+    if verdict not in VALID_VERDICTS:
+        return None, "bad_verdict"
+    if not isinstance(findings, list):
+        return None, "findings_not_list"
     if verdict == "CLEAN" and len(findings) != 0:
-        return None
+        return None, "clean_with_findings"
     if verdict == "ERROR_FOUND" and len(findings) == 0:
-        return None
+        return None, "error_without_findings"
 
     clean_findings: list[dict[str, object]] = []
     for item in findings:
         if not isinstance(item, dict):
-            return None
+            return None, "finding_not_object"
         etype = item.get("error_type")
         claim = item.get("claim_text")
         rep = item.get("reported_value")
         comp = item.get("computed_value")
         tol = item.get("tolerance")
         if etype not in VALID_ERROR_TYPES:
-            return None
+            return None, "bad_error_type"
         if not isinstance(claim, str) or not claim.strip():
-            return None
-        if not (_is_finite_number(rep) and _is_finite_number(comp) and _is_finite_number(tol)):
-            return None
-        if float(tol) < 0.0:
-            return None
+            return None, "bad_claim_text"
+        if not (_is_finite_number(rep) and _is_finite_number(comp) and _is_finite_number(tol)) or float(tol) < 0.0:
+            return None, "non_numeric_values"
         clean_findings.append(
             {
                 "error_type": etype,
@@ -90,7 +85,7 @@ def parse_verdict_json(response_text: str) -> dict[str, object] | None:
             }
         )
 
-    return {"verdict": verdict, "findings": clean_findings}
+    return {"verdict": verdict, "findings": clean_findings}, "ok"
 
 
 def _eval_unary_constant(node: ast.AST) -> Decimal | None:
@@ -108,11 +103,133 @@ def _eval_unary_constant(node: ast.AST) -> Decimal | None:
     return None
 
 
-class _CodeNumberVisitor(ast.NodeVisitor):
-    """Extract numeric and string-embedded numbers from Python AST without USub double-counting."""
+_PARSE_CALLS = frozenset({"Decimal", "float", "int", "Fraction", "StringIO", "read_csv", "read_table", "read_fwf"})
+_COMPUTE_CALLS = frozenset(
+    {
+        "sum", "fsum", "prod", "mean", "median", "stdev", "std", "var", "sf", "cdf", "ppf", "isf", "quantize",
+        "ttest_ind", "ttest_ind_from_stats", "ttest_rel", "ttest_1samp", "chi2_contingency", "fisher_exact",
+        "pearsonr", "spearmanr", "f_oneway", "binomtest", "cumsum", "diff",
+    }
+)
+_ARITH_OPS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)
 
-    def __init__(self) -> None:
+
+def _import_aliases(tree: ast.AST) -> dict[str, str]:
+    """Local name -> imported name for ``from m import x as y`` and ``import m as y`` (so ``D(...)`` is ``Decimal``)."""
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.asname:
+                    aliases[alias.asname] = alias.name.rsplit(".", 1)[-1]
+    return aliases
+
+
+def _callee_name(call: ast.Call, aliases: dict[str, str]) -> str:
+    func = call.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+    return aliases.get(name, name) if isinstance(func, ast.Name) else name
+
+
+def _bindings(tree: ast.AST) -> dict[str, list[ast.AST]]:
+    """Each simple name's assigned values, loop iterables and call-site arguments (for function parameters)."""
+    out: dict[str, list[ast.AST]] = {}
+    functions = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    # A class call binds its arguments to ``__init__``'s parameters after ``self``.
+    constructors = {
+        n.name: init
+        for n in ast.walk(tree)
+        if isinstance(n, ast.ClassDef)
+        for init in n.body
+        if isinstance(init, ast.FunctionDef) and init.name == "__init__"
+    }
+
+    def bind(target: ast.AST, value: ast.AST) -> None:
+        for name in ast.walk(target):
+            # ``self.rows = rows`` binds the attribute name, so a later ``self.rows`` load carries the same data.
+            if isinstance(name, ast.Name):
+                out.setdefault(name.id, []).append(value)
+            elif isinstance(name, ast.Attribute) and isinstance(name.ctx, ast.Store):
+                out.setdefault(name.attr, []).append(value)
+
+    fields = {
+        n.name: [f.target.id for f in n.body if isinstance(f, ast.AnnAssign) and isinstance(f.target, ast.Name)]
+        for n in ast.walk(tree)
+        if isinstance(n, ast.ClassDef) and n.name not in constructors
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and fields.get(node.func.id):
+            for field, arg in zip(fields[node.func.id], node.args, strict=False):
+                out.setdefault(field, []).append(arg)
+            for kw in node.keywords:
+                if kw.arg is not None:
+                    out.setdefault(kw.arg, []).append(kw.value)
+    for fn in functions.values():
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Return) and node.value is not None:
+                out.setdefault(fn.name, []).append(node.value)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                bind(target, node.value)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and node.value is not None:
+            bind(node.target, node.value)
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            bind(node.target, node.iter)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and (node.func.id in functions or node.func.id in constructors):
+            is_ctor = node.func.id in constructors
+            fn_args = (constructors[node.func.id] if is_ctor else functions[node.func.id]).args
+            params = [a.arg for a in [*fn_args.posonlyargs, *fn_args.args]][1 if is_ctor else 0 :]
+            for param, arg in zip(params, node.args, strict=False):
+                out.setdefault(param, []).append(arg)
+            if fn_args.vararg is not None:
+                out.setdefault(fn_args.vararg.arg, []).extend(node.args[len(params) :])
+            for kw in node.keywords:
+                if kw.arg is not None:
+                    out.setdefault(kw.arg, []).append(kw.value)
+    return out
+
+
+def _parse_input_string_ids(tree: ast.AST, bindings: dict[str, list[ast.AST]], aliases: dict[str, str]) -> set[int]:
+    """ids of string constants that flow into a parsing call (``Decimal``, ``float``, ``StringIO``, ``read_csv``...):
+    inside its arguments, the iterable of a loop or comprehension that parses, or a value bound to a name used there.
+    A string pasted into the code but never parsed (``x = "<document>"``) does not count."""
+
+    def contains_parse_call(node: ast.AST) -> bool:
+        return any(isinstance(n, ast.Call) and _callee_name(n, aliases) in _PARSE_CALLS for n in ast.walk(node))
+
+    roots: list[ast.AST] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _callee_name(node, aliases) in _PARSE_CALLS:
+            roots.extend([*node.args, *(kw.value for kw in node.keywords)])
+        elif isinstance(node, (ast.For, ast.AsyncFor)) and any(contains_parse_call(b) for b in node.body):
+            roots.append(node.iter)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            elts = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            if any(contains_parse_call(e) for e in elts):
+                roots.extend(gen.iter for gen in node.generators)
+
+    seen_names: set[str] = set()
+    string_ids: set[int] = set()
+    while roots:
+        root = roots.pop()
+        for n in ast.walk(root):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                string_ids.add(id(n))
+            elif isinstance(n, (ast.Name, ast.Attribute)):
+                ref = n.id if isinstance(n, ast.Name) else n.attr
+                if ref not in seen_names:
+                    seen_names.add(ref)
+                    roots.extend(bindings.get(ref, []))
+    return string_ids
+
+
+class _CodeNumberVisitor(ast.NodeVisitor):
+    """Extract numeric literals, and numbers inside parsed string literals, without USub double-counting."""
+
+    def __init__(self, parsed_string_ids: set[int]) -> None:
         self.numbers: list[Decimal] = []
+        self._parsed_string_ids = parsed_string_ids
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> None:
         val = _eval_unary_constant(node)
@@ -125,7 +242,8 @@ class _CodeNumberVisitor(ast.NodeVisitor):
     def visit_Constant(self, node: ast.Constant) -> None:
         val = node.value
         if isinstance(val, str):
-            self.numbers.extend(extract_nontrivial_numbers(val, csv_aware=True))
+            if id(node) in self._parsed_string_ids:
+                self.numbers.extend(extract_nontrivial_numbers(val, csv_aware=True))
         elif _is_finite_number(val):
             try:
                 dec = Decimal(str(val))
@@ -135,13 +253,48 @@ class _CodeNumberVisitor(ast.NodeVisitor):
                 self.numbers.append(dec)
 
 
+def _has_grounded_computation(tree: ast.AST, bindings: dict[str, list[ast.AST]], aliases: dict[str, str], is_doc_number) -> bool:
+    """Whether some arithmetic or statistical computation takes document data as an operand: a document number
+    literal, a parsing call, or a name whose value (transitively) comes from one."""
+    data_names: set[str] = set()
+
+    def has_data(node: ast.AST) -> bool:
+        for n in ast.walk(node):
+            if isinstance(n, ast.Name) and n.id in data_names:
+                return True
+            if isinstance(n, ast.Attribute) and n.attr in data_names:
+                return True
+            if isinstance(n, ast.Call) and _callee_name(n, aliases) in _PARSE_CALLS:
+                return True
+            if isinstance(n, (ast.Constant, ast.UnaryOp)) and (val := _eval_unary_constant(n)) is not None and is_doc_number(val):
+                return True
+        return False
+
+    changed = True
+    while changed:
+        changed = False
+        for name, values in bindings.items():
+            if name not in data_names and any(has_data(v) for v in values):
+                data_names.add(name)
+                changed = True
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, _ARITH_OPS) and (has_data(node.left) or has_data(node.right)):
+            return True
+        if isinstance(node, ast.AugAssign) and isinstance(node.op, _ARITH_OPS) and (has_data(node.target) or has_data(node.value)):
+            return True
+        if isinstance(node, ast.Call) and _callee_name(node, aliases) in _COMPUTE_CALLS and has_data(node):
+            return True
+    return False
+
+
 def extract_ast_code_numbers(code: str) -> list[Decimal] | None:
     """Parse Python code via AST and return extracted non-trivial Decimal literals, or None on SyntaxError."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
         return None
-    visitor = _CodeNumberVisitor()
+    visitor = _CodeNumberVisitor(_parse_input_string_ids(tree, _bindings(tree), _import_aliases(tree)))
     visitor.visit(tree)
     return visitor.numbers
 
@@ -197,6 +350,19 @@ def check_ast_grounding(code: str, document_text: str, exec_result: dict[str, ob
     code_numbers = extract_ast_code_numbers(code)
     if code_numbers is None:
         return {"grounded": False, "matched_count": 0, "required_count": required_count, "reason": "SyntaxError in code"}
+    tree = ast.parse(code)
+    if not _has_grounded_computation(
+        tree,
+        _bindings(tree),
+        _import_aliases(tree),
+        lambda val: is_nontrivial_number(val) and any(_numbers_match_with_scale(abs(val), d) for d in unique_mags),
+    ):
+        return {
+            "grounded": False,
+            "matched_count": 0,
+            "required_count": required_count,
+            "reason": "No arithmetic or statistical computation on document numbers",
+        }
 
     code_abs_list = [abs(c) for c in code_numbers]
     matched = sum(1 for d_abs in unique_mags if any(_numbers_match_with_scale(c_abs, d_abs) for c_abs in code_abs_list))
@@ -215,28 +381,37 @@ def _values_close(pred_val: float, gt_val: float, gt_tol: float, cap_scale_tol: 
 
 
 def _finding_matches(pred: dict[str, object], gt: dict[str, object]) -> bool:
-    """Match a predicted finding against a GT finding under consistent scale shift and alt equivalents."""
+    """Match a predicted finding against a GT finding (or its alternative readings) under one consistent scale shift."""
     p_rep = float(pred["reported_value"])
     p_comp = float(pred["computed_value"])
     g_rep = float(gt["reported_value"])
     g_tol = float(gt.get("tolerance", 0.0))
     gt_type = str(gt.get("error_type", ""))
 
-    comp_targets = [float(gt["computed_value"])]
-    for alt in gt.get("alt_computed_values", []) or []:
-        if _is_finite_number(alt):
-            comp_targets.append(float(alt))
+    targets = [(g_rep, float(gt["computed_value"]))]
+    targets += [(g_rep, float(alt)) for alt in gt.get("alt_computed_values", []) or [] if _is_finite_number(alt)]
+    targets += [
+        (float(pair[0]), float(pair[1]))
+        for pair in gt.get("alt_value_pairs", []) or []
+        if len(pair) == 2 and _is_finite_number(pair[0]) and _is_finite_number(pair[1])
+    ]
 
     exponents = _PCT_SCALE_EXPONENTS if gt_type == "PERCENTAGE_OR_RATIO" else _SCALE_EXPONENTS
     for exp in exponents:
         mult = 10.0**exp
         sr, sc = p_rep * mult, p_comp * mult
-        for g_comp in comp_targets:
-            # Cap oversized g_tol on scale-mismatch entries (e.g. 142k vs 142M) so 0 doesn't match 142k.
-            cap_tol = abs(g_rep) > 0 and abs(g_comp) > 0 and max(abs(g_rep), abs(g_comp)) / min(abs(g_rep), abs(g_comp)) > 10.0
-            if _values_close(sr, g_rep, g_tol, cap_tol) and _values_close(sc, g_comp, g_tol, cap_tol):
+        for t_rep, t_comp in targets:
+            # A unit-scale GT pairs values ~1000x apart under a tolerance sized for the larger one; cap it so a
+            # prediction of the smaller value cannot match the larger. Other types keep their stated tolerance.
+            cap_tol = (
+                gt_type == "UNIT_OR_SIGN"
+                and abs(t_rep) > 0
+                and abs(t_comp) > 0
+                and max(abs(t_rep), abs(t_comp)) / min(abs(t_rep), abs(t_comp)) > 10.0
+            )
+            if _values_close(sr, t_rep, g_tol, cap_tol) and _values_close(sc, t_comp, g_tol, cap_tol):
                 return True
-            if gt_type in _SWAP_TOLERANT_TYPES and _values_close(sc, g_rep, g_tol, cap_tol) and _values_close(sr, g_comp, g_tol, cap_tol):
+            if gt_type in _SWAP_TOLERANT_TYPES and _values_close(sc, t_rep, g_tol, cap_tol) and _values_close(sr, t_comp, g_tol, cap_tol):
                 return True
     return False
 
@@ -329,12 +504,13 @@ def score_audit_response(
     """Compute IDEA.md §4D deterministic verifier reward in [-1.0, +1.0] and metrics."""
     gt_verdict = str(ground_truth["verdict"])
     gt_findings = list(ground_truth.get("findings", []))
-    parsed = parse_verdict_json(response_text)
+    parsed, format_error = parse_verdict_json(response_text)
 
     if parsed is None:
         return {
             "reward": -1.0,
             "format_valid": False,
+            "format_error": format_error,
             "verdict_correct": False,
             "grounded": grounded,
             "pred_verdict": None,
@@ -356,6 +532,7 @@ def score_audit_response(
         return {
             "reward": reward,
             "format_valid": True,
+            "format_error": "ok",
             "verdict_correct": verdict_correct,
             "grounded": grounded,
             "pred_verdict": pred_verdict,
@@ -372,6 +549,7 @@ def score_audit_response(
         return {
             "reward": -0.8,
             "format_valid": True,
+            "format_error": "ok",
             "verdict_correct": False,
             "grounded": grounded,
             "pred_verdict": pred_verdict,
@@ -398,6 +576,7 @@ def score_audit_response(
     return {
         "reward": reward,
         "format_valid": True,
+        "format_error": "ok",
         "verdict_correct": True,
         "grounded": grounded,
         "pred_verdict": pred_verdict,

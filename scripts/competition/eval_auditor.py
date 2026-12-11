@@ -1,9 +1,10 @@
 """Single-command 2-turn TIR evaluator for the Forensic Numerical & Statistical Auditor."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from openai import OpenAI
@@ -14,13 +15,17 @@ except ImportError:
     hf_hub_download = None
 
 from scripts.competition.protocol import (
+    MISSING_CODE_RESULT,
     RUN_PYTHON_TOOL,
-    TURN2_INSTRUCTION,
+    append_retry_instruction,
+    append_tool_exchange,
+    append_turn2_instruction,
+    assistant_message,
     build_turn1_messages,
     extract_tool_call_code,
 )
 from scripts.competition.python_sandbox import run_python_sandbox
-from scripts.competition.verifier import check_ast_grounding, score_audit_response
+from scripts.competition.verifier import check_ast_grounding, parse_verdict_json, score_audit_response
 
 logger = logging.getLogger(__name__)
 
@@ -35,40 +40,66 @@ def load_eval_items(dataset_arg: str, filename: str = "audit_test.jsonl") -> lis
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _format_exec_output(exec_result: dict[str, object]) -> str:
-    stdout = str(exec_result.get("stdout") or "").strip()
-    stderr = str(exec_result.get("stderr") or "").strip()
-    exit_code = exec_result.get("exit_code")
-    parts = [f"exit_code={exit_code}"]
-    if stdout:
-        parts.append(f"stdout:\n{stdout}")
-    if stderr:
-        parts.append(f"stderr:\n{stderr}")
-    return "\n".join(parts)
+def _reasoning_text(msg: object) -> str:
+    """vLLM answers ``reasoning``, SGLang and older servers ``reasoning_content``."""
+    return str(getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None) or "")
 
 
-def _assistant_history_msg(msg: object) -> dict[str, object]:
-    """Convert OpenAI response message into a chat-completions history dict."""
-    out: dict[str, object] = {"role": "assistant", "content": getattr(msg, "content", None) or ""}
-    tool_calls = getattr(msg, "tool_calls", None)
-    if tool_calls:
-        out["tool_calls"] = [
-            {
-                "id": tc.id,
-                "type": "function",
-                "function": {"name": tc.function.name, "arguments": tc.function.arguments},
-            }
-            for tc in tool_calls
-        ]
-    return out
+def _wire_tool_calls(msg: object) -> list[dict[str, object]]:
+    return [
+        {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+        for tc in getattr(msg, "tool_calls", None) or []
+    ]
 
 
-def _append_user_turn(messages: list[dict[str, object]], content: str) -> None:
-    """Append a user turn, merging into the trailing user turn when non-native tool output precedes it."""
-    if messages and messages[-1].get("role") == "user":
-        messages[-1]["content"] = f"{messages[-1]['content']}\n\n{content}"
-    else:
-        messages.append({"role": "user", "content": content})
+def _chat(
+    client: OpenAI,
+    model: str,
+    messages: list[dict[str, object]],
+    max_tokens: int,
+    seed: int,
+    stage: str,
+    log: list[dict[str, object]],
+    tool_choice: str = "auto",
+) -> object:
+    """One chat completion with the run_python tool declared; records the raw turn in ``log``."""
+    resp = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        tools=[RUN_PYTHON_TOOL],
+        tool_choice=tool_choice,
+        temperature=0.0,
+        max_tokens=max_tokens,
+        seed=seed,
+    )
+    msg = resp.choices[0].message
+    log.append(
+        {
+            "stage": stage,
+            "finish_reason": getattr(resp.choices[0], "finish_reason", None),
+            "content": getattr(msg, "content", None) or "",
+            "reasoning": _reasoning_text(msg),
+            "tool_calls": _wire_tool_calls(msg),
+        }
+    )
+    return msg
+
+
+def _run_tool_turn(
+    messages: list[dict[str, object]], msg: object, native_only: bool = False
+) -> tuple[str | None, dict[str, object] | None, bool]:
+    """Execute the turn's run_python call (native, or fenced unless ``native_only``) and append the exchange.
+    Returns (code, result, is_native); result is None when the turn made no tool attempt. A native call without
+    usable code gets an error tool result, so the bounded retry can fix it instead of the row scoring as empty."""
+    wire_calls = _wire_tool_calls(msg)
+    if native_only and not wire_calls:
+        return None, None, False
+    code, tool_call_id, is_native = extract_tool_call_code(msg)
+    if code is None and not wire_calls:
+        return None, None, False
+    exec_res = run_python_sandbox(code, timeout_sec=5.0) if code is not None else MISSING_CODE_RESULT
+    append_tool_exchange(messages, assistant_message(getattr(msg, "content", None), wire_calls), exec_res, tool_call_id)
+    return code, exec_res, is_native or bool(wire_calls)
 
 
 def _evaluate_single_item(
@@ -77,108 +108,53 @@ def _evaluate_single_item(
     item: dict[str, object],
     seed: int,
     max_tokens: int,
+    turn2_max_tokens: int,
 ) -> dict[str, object]:
-    """Run Turn 1 (+1 bounded retry on traceback) -> Python sandbox -> Turn 2 adjudication."""
+    """Turn 1 (+1 bounded retry on a failed run) -> sandbox -> Turn 2 (+1 executed extra call, then tool_choice=none)."""
     doc_text = str(item["document_text"])
     messages: list[dict[str, object]] = build_turn1_messages(doc_text)
-    exec_res: dict[str, object] = {
-        "stdout": "",
-        "stderr": "No tool call emitted",
-        "exit_code": 1,
-        "timed_out": False,
-        "elapsed_ms": 0.0,
-    }
+    log: list[dict[str, object]] = []
+    exec_res: dict[str, object] = {"stdout": "", "stderr": "No tool call emitted", "exit_code": 1, "timed_out": False, "elapsed_ms": 0.0}
     code: str | None = None
-    is_native = False
+    native = False
     retried = False
+    turn2_extra_call = False
     api_error: str | None = None
-    turn1_fr: str | None = None
-    turn1b_fr: str | None = None
-    turn2_fr: str | None = None
-    turn1_reasoning_chars = 0
-    sub_max_tokens = min(max_tokens, 6144)
 
     try:
-        resp1 = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            tools=[RUN_PYTHON_TOOL],
-            tool_choice="auto",
-            temperature=0.0,
-            max_tokens=max_tokens,
-            seed=seed,
-        )
-        turn1_fr = getattr(resp1.choices[0], "finish_reason", None)
-        msg1 = resp1.choices[0].message
-        turn1_reasoning_chars = len(getattr(msg1, "reasoning_content", None) or "")
-        code, tool_call_id, is_native = extract_tool_call_code(msg1)
-
-        if code is not None:
-            exec_res = run_python_sandbox(code, timeout_sec=5.0)
-            messages.append(_assistant_history_msg(msg1))
-            tool_output = _format_exec_output(exec_res)
-            if is_native and tool_call_id:
-                messages.append({"role": "tool", "tool_call_id": tool_call_id, "content": tool_output})
-            else:
-                _append_user_turn(messages, f"Python execution result:\n{tool_output}")
-
-            # Bounded Turn 1b retry once if Turn 1 failed with a Python syntax/runtime error.
+        msg1 = _chat(client, model, messages, max_tokens, seed, "turn1", log)
+        code, tool_res, native = _run_tool_turn(messages, msg1)
+        if tool_res is None:
+            # No tool attempt: the model answered directly in Turn 1.
+            turn2_text = log[-1]["content"]
+        else:
+            exec_res = tool_res
             if exec_res.get("exit_code") != 0:
                 retried = True
-                retry_msg = (
-                    "Your Python script failed. Fix the error and re-run `run_python` once."
-                    if is_native
-                    else "Your Python script failed. Output a corrected ```python``` script."
-                )
-                _append_user_turn(messages, retry_msg)
-                resp1b = client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    tools=[RUN_PYTHON_TOOL],
-                    tool_choice="auto",
-                    temperature=0.0,
-                    max_tokens=sub_max_tokens,
-                    seed=seed,
-                )
-                turn1b_fr = getattr(resp1b.choices[0], "finish_reason", None)
-                msg1b = resp1b.choices[0].message
-                code_b, tc_id_b, native_b = extract_tool_call_code(msg1b)
-                if code_b is not None:
-                    code = code_b
-                    is_native = native_b
-                    exec_res = run_python_sandbox(code, timeout_sec=5.0)
-                    messages.append(_assistant_history_msg(msg1b))
-                    tool_out_b = _format_exec_output(exec_res)
-                    if native_b and tc_id_b:
-                        messages.append({"role": "tool", "tool_call_id": tc_id_b, "content": tool_out_b})
-                    else:
-                        _append_user_turn(messages, f"Python execution result:\n{tool_out_b}")
-                elif (getattr(msg1b, "content", None) or "").strip() or getattr(msg1b, "tool_calls", None):
-                    messages.append(_assistant_history_msg(msg1b))
-                elif messages and messages[-1].get("content") == retry_msg:
-                    # Drop standalone empty retry prompt so roles keep alternating.
-                    messages.pop()
-
-            _append_user_turn(messages, TURN2_INSTRUCTION)
-            resp2 = client.chat.completions.create(
-                model=model,
-                messages=messages,
-                tools=[RUN_PYTHON_TOOL],
-                temperature=0.0,
-                max_tokens=sub_max_tokens,
-                seed=seed,
-            )
-            turn2_fr = getattr(resp2.choices[0], "finish_reason", None)
-            turn2_text = getattr(resp2.choices[0].message, "content", None) or ""
-        else:
-            # Model skipped tool call and may have answered directly in Turn 1.
-            turn2_text = getattr(msg1, "content", None) or ""
+                append_retry_instruction(messages, native)
+                msg1b = _chat(client, model, messages, turn2_max_tokens, seed, "turn1b", log)
+                code_b, res_b, native_b = _run_tool_turn(messages, msg1b)
+                if res_b is not None:
+                    if code_b is not None:
+                        code, exec_res, native = code_b, res_b, native_b
+                elif log[-1]["content"].strip():
+                    messages.append(assistant_message(log[-1]["content"]))
+            append_turn2_instruction(messages)
+            msg2 = _chat(client, model, messages, turn2_max_tokens, seed, "turn2", log)
+            _, res2, _ = _run_tool_turn(messages, msg2, native_only=True)
+            turn2_text = log[-1]["content"]
+            if res2 is not None:
+                turn2_extra_call = True
+                _chat(client, model, messages, turn2_max_tokens, seed, "turn2_final", log, tool_choice="none")
+                # Keep a verdict the Turn-2 reply already gave beside its extra call if the final answer has none.
+                if parse_verdict_json(log[-1]["content"])[0] is not None or parse_verdict_json(turn2_text)[0] is None:
+                    turn2_text = log[-1]["content"]
     except Exception as exc:
         logger.warning("API error on audit item %s: %s", item.get("id"), exc)
         api_error = str(exc)
         turn2_text = ""
 
-    truncated = any(fr == "length" for fr in (turn1_fr, turn1b_fr, turn2_fr))
+    finish = {entry["stage"]: entry["finish_reason"] for entry in log}
     grounding = (
         check_ast_grounding(code, doc_text, exec_res)
         if code is not None
@@ -193,16 +169,20 @@ def _evaluate_single_item(
         "wrapper": item["wrapper"],
         "length_bucket": item["length_bucket"],
         "has_ulp_trap": bool(item["origin"] == "clean_ulp_trap" or item.get("metadata", {}).get("has_ulp_rounding_trap")),
-        "native_tool_call": is_native,
+        "native_tool_call": native,
         "retried": retried,
+        "turn2_extra_call": turn2_extra_call,
         "exec_exit_code": exec_res.get("exit_code"),
         "exec_ms": exec_res.get("elapsed_ms"),
-        "turn1_finish_reason": turn1_fr,
-        "turn1b_finish_reason": turn1b_fr,
-        "turn2_finish_reason": turn2_fr,
-        "truncated": truncated,
-        "turn1_reasoning_chars": turn1_reasoning_chars,
-        "turn2_preview": turn2_text[:250],
+        "turn1_finish_reason": finish.get("turn1"),
+        "turn1b_finish_reason": finish.get("turn1b"),
+        "turn2_finish_reason": finish.get("turn2_final", finish.get("turn2")),
+        "truncated": any(entry["finish_reason"] == "length" for entry in log),
+        "turn1_reasoning_chars": len(log[0]["reasoning"]) if log else 0,
+        "turn2_text": turn2_text,
+        "code": code,
+        "exec_stdout": exec_res.get("stdout"),
+        "turns": log,
         "api_error": api_error,
         "grounding": grounding,
         **score,
@@ -223,15 +203,23 @@ def summarize_results(rows: list[dict[str, object]]) -> dict[str, object]:
         tp_sum = sum(int(r["tp"]) for r in err_sub)
         fp_sum = sum(int(r["extra_spurious"]) for r in err_sub)
         fn_sum = sum(1 for r in err_sub if r["pred_verdict"] != "ERROR_FOUND")
-        # Micro-style finding precision/recall on ERROR_FOUND plus macro item F1.
+        err_valid = [r for r in err_sub if r["format_valid"]]
+        clean_valid = [r for r in clean_sub if r["format_valid"]]
+        # Macro item F1 over all ERROR_FOUND items (invalid rows score 0) and over format-valid ones only.
         macro_f1 = (sum(float(r["f1"]) for r in err_sub) / len(err_sub)) if err_sub else 0.0
-        clean_fp = (sum(1 for r in clean_sub if r["pred_verdict"] != "CLEAN") / len(clean_sub)) if clean_sub else 0.0
+        macro_f1_valid = (sum(float(r["f1"]) for r in err_valid) / len(err_valid)) if err_valid else 0.0
+        # A false positive is an ERROR_FOUND verdict on a CLEAN item; an invalid answer is counted separately.
+        clean_fp = (sum(1 for r in clean_sub if r["pred_verdict"] == "ERROR_FOUND") / len(clean_sub)) if clean_sub else 0.0
+        clean_fp_valid = (sum(1 for r in clean_valid if r["pred_verdict"] == "ERROR_FOUND") / len(clean_valid)) if clean_valid else 0.0
         return {
             "count": len(sub),
             "mean_reward": round(sum(float(r["reward"]) for r in sub) / len(sub), 4),
             "verdict_acc": round(sum(1 for r in sub if r["verdict_correct"]) / len(sub), 4),
             "error_macro_f1": round(macro_f1, 4),
+            "error_macro_f1_format_valid": round(macro_f1_valid, 4),
             "clean_fp_rate": round(clean_fp, 4),
+            "clean_fp_rate_format_valid": round(clean_fp_valid, 4),
+            "invalid_rate": round(sum(1 for r in sub if not r["format_valid"]) / len(sub), 4),
             "grounding_rate": round(sum(1 for r in sub if r["grounded"]) / len(sub), 4),
             "format_valid_rate": round(sum(1 for r in sub if r["format_valid"]) / len(sub), 4),
             "tp_findings": tp_sum,
@@ -241,6 +229,7 @@ def summarize_results(rows: list[dict[str, object]]) -> dict[str, object]:
 
     ulp_clean = [r for r in rows if r["gt_verdict"] == "CLEAN" and r["has_ulp_trap"]]
     organic = [r for r in rows if str(r["origin"]).startswith("organic")]
+    organic_manual = [r for r in rows if r["origin"] == "organic_verified_manual"]
     long_docs = [r for r in rows if r["length_bucket"] == "long"]
 
     truncated_count = sum(1 for r in rows if r.get("truncated"))
@@ -251,13 +240,17 @@ def summarize_results(rows: list[dict[str, object]]) -> dict[str, object]:
         "truncated_rate": round(truncated_count / n, 4),
         "native_tool_call_rate": round(sum(1 for r in rows if r["native_tool_call"]) / n, 4),
         "retry_rate": round(sum(1 for r in rows if r["retried"]) / n, 4),
-        "ulp_clean_trap_fp_rate": round(
-            sum(1 for r in ulp_clean if r["pred_verdict"] != "CLEAN") / len(ulp_clean), 4
-        )
+        "turn2_extra_call_rate": round(sum(1 for r in rows if r["turn2_extra_call"]) / n, 4),
+        "format_errors": dict(Counter(str(r["format_error"]) for r in rows if not r["format_valid"])),
+        "ulp_clean_trap_fp_rate": round(sum(1 for r in ulp_clean if r["pred_verdict"] == "ERROR_FOUND") / len(ulp_clean), 4)
+        if ulp_clean
+        else None,
+        "ulp_clean_trap_invalid_rate": round(sum(1 for r in ulp_clean if not r["format_valid"]) / len(ulp_clean), 4)
         if ulp_clean
         else None,
         "ulp_clean_trap_count": len(ulp_clean),
         "organic_slice": _slice_stats(organic),
+        "organic_verified_manual_slice": _slice_stats(organic_manual),
         "long_context_slice": _slice_stats(long_docs),
         "by_source": {s: _slice_stats([r for r in rows if r["source"] == s]) for s in sorted({str(r["source"]) for r in rows})},
         "by_wrapper": {w: _slice_stats([r for r in rows if r["wrapper"] == w]) for w in sorted({str(r["wrapper"]) for r in rows})},
@@ -272,7 +265,8 @@ def run_eval(
     seed: int = 42,
     max_items: int | None = None,
     concurrency: int = 8,
-    max_tokens: int = 8192,
+    max_tokens: int = 16384,
+    turn2_max_tokens: int = 16384,
     out_json: Path | None = None,
 ) -> dict[str, object]:
     """Run full 2-turn TIR evaluation against an OpenAI-compatible vLLM endpoint."""
@@ -283,7 +277,7 @@ def run_eval(
     client = OpenAI(base_url=base_url, api_key="EMPTY")
     results: list[dict[str, object]] = []
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        futures = [pool.submit(_evaluate_single_item, client, model, item, seed, max_tokens) for item in items]
+        futures = [pool.submit(_evaluate_single_item, client, model, item, seed, max_tokens, turn2_max_tokens) for item in items]
         for fut in as_completed(futures):
             results.append(fut.result())
 
@@ -305,7 +299,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-items", type=int, default=None)
     parser.add_argument("--concurrency", type=int, default=8)
-    parser.add_argument("--max-tokens", type=int, default=8192)
+    parser.add_argument("--max-tokens", type=int, default=16384, help="Turn-1 generation budget.")
+    parser.add_argument("--turn2-max-tokens", type=int, default=16384, help="Budget for the retry and Turn-2 calls.")
     parser.add_argument("--out-json", type=Path, default=None)
     return parser.parse_args()
 
@@ -322,6 +317,7 @@ def main() -> None:
         max_items=args.max_items,
         concurrency=args.concurrency,
         max_tokens=args.max_tokens,
+        turn2_max_tokens=args.turn2_max_tokens,
         out_json=args.out_json,
     )
     logger.info("Audit eval summary: %s", json.dumps(payload["summary"], indent=2))

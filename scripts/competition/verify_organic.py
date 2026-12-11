@@ -1,11 +1,11 @@
 """Cross-source verifier for mined organic PMC error candidates against S3 article text."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
-from pathlib import Path
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 from botocore.exceptions import BotoCoreError, ClientError
 

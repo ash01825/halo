@@ -4,8 +4,8 @@ import argparse
 import json
 import logging
 import math
-from pathlib import Path
 import re
+from pathlib import Path
 
 from scipy import stats
 
@@ -440,7 +440,8 @@ def compute_stat_p_interval(test_type: str, stat_str: str, df_vals: tuple[float,
     return min(p_candidates), max(p_candidates), exact_p
 
 
-def _check_p_contradiction(p_interval: tuple[float, float], op: str, p_rep_str: str) -> tuple[bool, float]:
+def check_p_contradiction(p_interval: tuple[float, float], op: str, p_rep_str: str) -> tuple[bool, float]:
+    """Return (reported p contradicts the half-ULP p interval by > 0.01, nearest interval endpoint)."""
     p_min, p_max = p_interval
     p_rep = float(p_rep_str)
     half_ulp_p = 0.5 * (10.0 ** (-count_decimal_places(p_rep_str)))
@@ -475,7 +476,7 @@ def _mine_rule3_statcheck(text: str) -> list[dict[str, object]]:
             if res is None:
                 continue
             p_min, p_max, _ = res
-            is_bad, comp_p = _check_p_contradiction((p_min, p_max), gd["op"], gd["pval"])
+            is_bad, comp_p = check_p_contradiction((p_min, p_max), gd["op"], gd["pval"])
             if not is_bad:
                 continue
             if test_type == "z" and has_exact and abs(float(gd["pval"]) - comp_p) <= 0.05:
@@ -543,6 +544,7 @@ def mine_organic_candidates(in_jsonl: Path, out_jsonl: Path) -> dict[str, int]:
                 "pmcid": rec["pmcid"],
                 "pmid": rec["pmid"],
                 "journal_issn": rec["journal_issn"],
+                "journal_key": rec.get("journal_key", ""),
                 "journal_title": rec["journal_title"],
                 "pub_year": rec["pub_year"],
                 "title": rec["title"],

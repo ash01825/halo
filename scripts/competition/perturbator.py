@@ -2,12 +2,12 @@
 
 import argparse
 import copy
-from decimal import Decimal, ROUND_HALF_UP
 import json
 import logging
-from pathlib import Path
 import random
 import re
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
 
 from scripts.competition.numeric_parsing import (
     COL_N_RE,
@@ -22,6 +22,7 @@ from scripts.competition.numeric_parsing import (
 )
 from scripts.competition.pmc_organic_miner import (
     STAT_PATTERNS,
+    check_p_contradiction,
     compute_stat_p_interval,
     is_row_percentage_table,
     mine_pmc_record,
@@ -30,6 +31,8 @@ from scripts.competition.prompt_wrappers import WRAPPERS, render_document
 from scripts.competition.table_grid import get_innermost_header_cell, join_col_header
 
 logger = logging.getLogger(__name__)
+
+ROUNDING_NOTE = "Amounts may not sum exactly due to rounding."
 
 
 def format_like_original(orig: str, new_val: Decimal) -> str:
@@ -87,45 +90,105 @@ def _transpose_or_offset_decimal(val: Decimal, dp: int, rng: random.Random) -> D
     return (abs_val + direction * delta) * sign
 
 
+def _sec_unit_note(label: str, col_hdr: str, cell: str, scale: str) -> str:
+    return f"In the accompanying summary note ({scale}), {label} for {col_hdr} is cited as {cell} ({scale})."
+
+
+def _sec_mdna_note(label: str, raw_from: str, hdr_from: str, raw_to: str, hdr_to: str, pct: float) -> str:
+    return (
+        f"Management Discussion: {label} changed from {raw_from} ({hdr_from}) to {raw_to} ({hdr_to}), "
+        f"representing a {pct:+.1f}% change."
+    )
+
+
+def _sec_xref_note(label: str, col_hdr: str, cell: str, unit_scale: str) -> str:
+    scale_note = f" (amounts {unit_scale})" if unit_scale and unit_scale != "unspecified" else ""
+    return f"Segment Summary Cross-Reference: {label} for {col_hdr} was reported as {cell}{scale_note}."
+
+
+def _sec_unit_row(rows: list[list[str]]) -> tuple[int, Decimal] | None:
+    """First non-per-share row whose first data cell is >= 50 in magnitude."""
+    for r_idx, row in enumerate(rows):
+        label = row[0].strip()
+        if not label or PER_SHARE_ROW_RE.search(label):
+            continue
+        parsed = parse_financial_number(row[1]) if len(row) > 1 else None
+        if parsed is not None and abs(parsed[0]) >= 50:
+            return r_idx, parsed[0]
+    return None
+
+
+def _sec_pct_candidates(rows: list[list[str]]) -> list[tuple[int, Decimal, Decimal, str, str]]:
+    if not rows or len(rows[0]) < 3:
+        return []
+    cands = []
+    for r_idx, row in enumerate(rows):
+        label = row[0].strip()
+        if not label or PER_SHARE_ROW_RE.search(label):
+            continue
+        p1, p2 = parse_financial_number(row[1]), parse_financial_number(row[2])
+        if p1 is not None and p2 is not None and p2[0] > 10 and p1[0] > 0 and p1[0] != p2[0]:
+            cands.append((r_idx, p1[0], p2[0], row[1].strip(), row[2].strip()))
+    return cands
+
+
+def _sec_xref_candidates(rows: list[list[str]]) -> list[tuple[int, Decimal, int, str]]:
+    cands = []
+    for r_idx, row in enumerate(rows):
+        label = row[0].strip()
+        if not label or PER_SHARE_ROW_RE.search(label):
+            continue
+        parsed = parse_financial_number(row[1]) if len(row) > 1 else None
+        if parsed is not None and abs(parsed[0]) >= 25:
+            cands.append((r_idx, parsed[0], parsed[1], row[1].strip()))
+    return cands
+
+
+def _sole_failed_total(rows: list[list[str]], r_idx: int, col_idx: int) -> bool:
+    """Whether (r_idx, col_idx) is the only Total that fails reconciliation, i.e. no other total consumes it."""
+    failed = audit_sec_statement_totals(rows)["failed_checks"]
+    return [(f["row"], f["col"]) for f in failed] == [(r_idx, col_idx)]
+
+
 def _perturb_sec_arithmetic_sum(rec: dict[str, object], rng: random.Random) -> tuple[dict[str, object], str, list[dict[str, object]]] | None:
-    """Perturb a verified SEC Total row cell (leaf total or grand total) by > 2 ULP."""
+    """Perturb a verified SEC Total cell by > 2 ULP where it is the only total the change breaks."""
     rows = rec.get("rows", [])
     if not rows:
         return None
     blocks = [b for b in audit_sec_statement_totals(rows)["verified_blocks"] if abs(b["total_val"]) >= 10]
-    if not blocks:
-        return None
+    rng.shuffle(blocks)
+    for blk in blocks:
+        mut = copy.deepcopy(rec)
+        r_idx, col_idx = blk["total_row"], blk["col_idx"]
+        orig_cell = mut["rows"][r_idx][col_idx]
+        new_val = _transpose_or_offset_decimal(blk["total_val"], blk["total_dp"], rng)
+        if abs(new_val - blk["computed_sum"]) <= blk["slack"] + (Decimal(10) ** (-blk["total_dp"])):
+            new_val = blk["computed_sum"] + max(blk["slack"] * 3, Decimal("10"))
+        new_cell = format_like_original(orig_cell, new_val)
+        mut["rows"][r_idx][col_idx] = new_cell
+        # A subtotal consumed by a later total would break that total too and leave the ground truth incomplete.
+        if not _sole_failed_total(mut["rows"], r_idx, col_idx):
+            continue
+        col_hdr = join_col_header(mut["headers"], col_idx) or f"Col {col_idx + 1}"
+        label = mut["rows"][r_idx][0].strip()
+        return mut, "", [
+            {
+                "error_type": "ARITHMETIC_SUM",
+                "claim_text": f"{label} ({col_hdr}): {new_cell}",
+                "reported_value": float(new_val),
+                "computed_value": float(blk["computed_sum"]),
+                "tolerance": float(blk["slack"]),
+            }
+        ]
+    return None
 
-    mut = copy.deepcopy(rec)
-    blk = rng.choice(blocks)
-    r_idx, col_idx = blk["total_row"], blk["col_idx"]
-    orig_cell = mut["rows"][r_idx][col_idx]
-    new_val = _transpose_or_offset_decimal(blk["total_val"], blk["total_dp"], rng)
-    if abs(new_val - blk["computed_sum"]) <= blk["slack"] + (Decimal(10) ** (-blk["total_dp"])):
-        new_val = blk["computed_sum"] + max(blk["slack"] * 3, Decimal("10"))
-    new_cell = format_like_original(orig_cell, new_val)
-    mut["rows"][r_idx][col_idx] = new_cell
 
-    col_hdr = join_col_header(mut["headers"], col_idx) or f"Col {col_idx + 1}"
-    label = mut["rows"][r_idx][0].strip()
-    return mut, "", [
-        {
-            "error_type": "ARITHMETIC_SUM",
-            "claim_text": f"{label} ({col_hdr}): {new_cell}",
-            "reported_value": float(new_val),
-            "computed_value": float(blk["computed_sum"]),
-            "tolerance": float(blk["slack"]),
-        }
-    ]
-
-
-def _perturb_sec_unit_or_sign(rec: dict[str, object], rng: random.Random) -> tuple[dict[str, object], str, list[dict[str, object]]] | None:
-    """Flip a verified negative parenthetical addend sign or inject a unit-scale contradiction."""
+def _perturb_sec_sign_flip(rec: dict[str, object], rng: random.Random) -> tuple[dict[str, object], str, list[dict[str, object]]] | None:
+    """Flip a verified negative parenthetical addend's sign where its block total is the only total it breaks."""
     rows = rec.get("rows", [])
     if not rows:
         return None
-    mut = copy.deepcopy(rec)
-    headers = mut["headers"]
+    headers = rec["headers"]
 
     sign_candidates: list[tuple[int, int, int, Decimal, Decimal, Decimal, Decimal]] = []
     for blk in audit_sec_statement_totals(rows)["verified_blocks"]:
@@ -137,10 +200,13 @@ def _perturb_sec_unit_or_sign(rec: dict[str, object], rng: random.Random) -> tup
                         (item_r, blk["col_idx"], blk["total_row"], item_val, blk["total_val"], new_sum, blk["slack"])
                     )
 
-    if sign_candidates:
-        item_r, col_idx, tot_r, item_val, rep_tot, new_sum, slack = rng.choice(sign_candidates)
+    rng.shuffle(sign_candidates)
+    for item_r, col_idx, tot_r, item_val, rep_tot, new_sum, slack in sign_candidates:
+        mut = copy.deepcopy(rec)
         flipped_cell = format_like_original(mut["rows"][item_r][col_idx], -item_val)
         mut["rows"][item_r][col_idx] = flipped_cell
+        if not _sole_failed_total(mut["rows"], tot_r, col_idx):
+            continue
         col_hdr = join_col_header(headers, col_idx) or f"Col {col_idx + 1}"
         tot_label = mut["rows"][tot_r][0].strip()
         return mut, "", [
@@ -150,67 +216,54 @@ def _perturb_sec_unit_or_sign(rec: dict[str, object], rng: random.Random) -> tup
                 "reported_value": float(rep_tot),
                 "computed_value": float(new_sum),
                 "tolerance": float(slack),
+                # Item-level reading of the same error: the line shows +|v| where the total implies -|v|.
+                "alt_value_pairs": [[float(-item_val), float(item_val)]],
             }
         ]
-
-    unit_scale = str(mut.get("unit_scale") or "")
-    if unit_scale not in ("in millions", "in thousands"):
-        return None
-    wrong_scale = "in thousands" if unit_scale == "in millions" else "in millions"
-    for r_idx, row in enumerate(mut["rows"]):
-        label = row[0].strip()
-        if not label or PER_SHARE_ROW_RE.search(label):
-            continue
-        parsed = parse_financial_number(row[1]) if len(row) > 1 else None
-        if parsed is not None and abs(parsed[0]) >= 50:
-            col_hdr = join_col_header(headers, 1) or "Col 2"
-            val = parsed[0]
-            true_dollars = val * (Decimal("1000000") if unit_scale == "in millions" else Decimal("1000"))
-            claimed_dollars = val * (Decimal("1000") if wrong_scale == "in thousands" else Decimal("1000000"))
-            narrative = (
-                f"In the accompanying summary note ({wrong_scale}), {label} for {col_hdr} "
-                f"is cited as {row[1].strip()} ({wrong_scale})."
-            )
-            return mut, narrative, [
-                {
-                    "error_type": "UNIT_OR_SIGN",
-                    "claim_text": narrative,
-                    "reported_value": float(claimed_dollars),
-                    "computed_value": float(true_dollars),
-                    "tolerance": float(abs(true_dollars) * Decimal("0.01")),
-                }
-            ]
     return None
+
+
+def _perturb_sec_unit_scale(rec: dict[str, object], rng: random.Random) -> tuple[dict[str, object], str, list[dict[str, object]]] | None:
+    """Inject a summary note citing a table value under the wrong unit scale (thousands vs millions)."""
+    rows = rec.get("rows", [])
+    headers = rec.get("headers", [])
+    unit_scale = str(rec.get("unit_scale") or "")
+    if not rows or unit_scale not in ("in millions", "in thousands"):
+        return None
+    unit_row = _sec_unit_row(rows)
+    if unit_row is None:
+        return None
+    r_idx, val = unit_row
+    wrong_scale = "in thousands" if unit_scale == "in millions" else "in millions"
+    col_hdr = join_col_header(headers, 1) or "Col 2"
+    true_dollars = val * (Decimal("1000000") if unit_scale == "in millions" else Decimal("1000"))
+    claimed_dollars = val * (Decimal("1000") if wrong_scale == "in thousands" else Decimal("1000000"))
+    narrative = _sec_unit_note(rows[r_idx][0].strip(), col_hdr, rows[r_idx][1].strip(), wrong_scale)
+    return copy.deepcopy(rec), narrative, [
+        {
+            "error_type": "UNIT_OR_SIGN",
+            "claim_text": narrative,
+            "reported_value": float(claimed_dollars),
+            "computed_value": float(true_dollars),
+            "tolerance": float(abs(true_dollars) * Decimal("0.01")),
+        }
+    ]
 
 
 def _perturb_sec_percentage(rec: dict[str, object], rng: random.Random) -> tuple[dict[str, object], str, list[dict[str, object]]] | None:
     """Inject a false YoY percentage change sentence comparing two columns."""
     rows = rec.get("rows", [])
-    if not rows or len(rows[0]) < 3:
-        return None
-    mut = copy.deepcopy(rec)
-    headers = mut["headers"]
-    cands: list[tuple[int, Decimal, Decimal, str, str]] = []
-    for r_idx, row in enumerate(rows):
-        label = row[0].strip()
-        if not label or PER_SHARE_ROW_RE.search(label):
-            continue
-        p1, p2 = parse_financial_number(row[1]), parse_financial_number(row[2])
-        if p1 is not None and p2 is not None and p2[0] > 10 and p1[0] > 0 and p1[0] != p2[0]:
-            cands.append((r_idx, p1[0], p2[0], row[1].strip(), row[2].strip()))
+    cands = _sec_pct_candidates(rows)
     if not cands:
         return None
-
+    headers = rec["headers"]
     r_idx, v1, v2, raw1, raw2 = rng.choice(cands)
     true_pct = float(((v1 - v2) / abs(v2)) * Decimal("100"))
     bad_pct = round(true_pct + rng.choice([-14.5, -9.8, 11.4, 17.6]), 1)
     h1 = join_col_header(headers, 1) or "Col 2"
     h2 = join_col_header(headers, 2) or "Col 3"
-    narrative = (
-        f"Management Discussion: {rows[r_idx][0].strip()} changed from {raw2} ({h2}) to {raw1} ({h1}), "
-        f"representing a {bad_pct:+.1f}% change."
-    )
-    return mut, narrative, [
+    narrative = _sec_mdna_note(rows[r_idx][0].strip(), raw2, h2, raw1, h1, bad_pct)
+    return copy.deepcopy(rec), narrative, [
         {
             "error_type": "PERCENTAGE_OR_RATIO",
             "claim_text": narrative,
@@ -224,29 +277,15 @@ def _perturb_sec_percentage(rec: dict[str, object], rng: random.Random) -> tuple
 def _perturb_sec_cross_table(rec: dict[str, object], rng: random.Random) -> tuple[dict[str, object], str, list[dict[str, object]]] | None:
     """Inject a cross-narrative quote mismatch against a real table number."""
     rows = rec.get("rows", [])
-    if not rows:
-        return None
-    mut = copy.deepcopy(rec)
-    headers = mut["headers"]
-    cands: list[tuple[int, Decimal, int, str]] = []
-    for r_idx, row in enumerate(rows):
-        label = row[0].strip()
-        if not label or PER_SHARE_ROW_RE.search(label):
-            continue
-        parsed = parse_financial_number(row[1]) if len(row) > 1 else None
-        if parsed is not None and abs(parsed[0]) >= 25:
-            cands.append((r_idx, parsed[0], parsed[1], row[1].strip()))
+    cands = _sec_xref_candidates(rows)
     if not cands:
         return None
-
     r_idx, true_val, dp, orig_cell = rng.choice(cands)
     bad_val = _transpose_or_offset_decimal(true_val, dp, rng)
     bad_cell = format_like_original(orig_cell, bad_val)
-    h1 = join_col_header(headers, 1) or "Col 2"
-    unit_scale = str(mut.get("unit_scale") or "").strip()
-    scale_note = f" (amounts {unit_scale})" if unit_scale and unit_scale != "unspecified" else ""
-    narrative = f"Segment Summary Cross-Reference: {rows[r_idx][0].strip()} for {h1} was reported as {bad_cell}{scale_note}."
-    return mut, narrative, [
+    h1 = join_col_header(rec["headers"], 1) or "Col 2"
+    narrative = _sec_xref_note(rows[r_idx][0].strip(), h1, bad_cell, str(rec.get("unit_scale") or "").strip())
+    return copy.deepcopy(rec), narrative, [
         {
             "error_type": "CROSS_TABLE",
             "claim_text": narrative,
@@ -257,11 +296,45 @@ def _perturb_sec_cross_table(rec: dict[str, object], rng: random.Random) -> tupl
     ]
 
 
+def _true_sec_narrative(rec: dict[str, object], kind: str, rng: random.Random) -> str | None:
+    """Render a SEC narrative template with the table's true values, so narrative presence carries no label."""
+    rows = rec.get("rows", [])
+    headers = rec.get("headers", [])
+    if not rows:
+        return None
+    if kind == "summary_note":
+        unit_scale = str(rec.get("unit_scale") or "")
+        unit_row = _sec_unit_row(rows) if unit_scale in ("in millions", "in thousands") else None
+        if unit_row is None:
+            return None
+        r_idx, _ = unit_row
+        return _sec_unit_note(rows[r_idx][0].strip(), join_col_header(headers, 1) or "Col 2", rows[r_idx][1].strip(), unit_scale)
+    if kind == "mdna":
+        cands = _sec_pct_candidates(rows)
+        if not cands:
+            return None
+        r_idx, v1, v2, raw1, raw2 = rng.choice(cands)
+        true_pct = round(float(((v1 - v2) / abs(v2)) * Decimal("100")), 1)
+        return _sec_mdna_note(
+            rows[r_idx][0].strip(), raw2, join_col_header(headers, 2) or "Col 3", raw1, join_col_header(headers, 1) or "Col 2", true_pct
+        )
+    cands = _sec_xref_candidates(rows)
+    if not cands:
+        return None
+    r_idx, _, _, orig_cell = rng.choice(cands)
+    return _sec_xref_note(rows[r_idx][0].strip(), join_col_header(headers, 1) or "Col 2", orig_cell, str(rec.get("unit_scale") or "").strip())
+
+
+def _only_intended_findings(mut_rec: dict[str, object], intended_claim: str) -> bool:
+    """Whether the organic-error rules find nothing in the mutated PMC record beyond the intended cell, so a
+    changed Total or n (p%) cell does not silently break a row-total column or a sibling check."""
+    return all(f["claim_text"] == intended_claim for f in mine_pmc_record(mut_rec))
+
+
 def _perturb_pmc_arithmetic_sum(rec: dict[str, object], rng: random.Random) -> tuple[dict[str, object], str, list[dict[str, object]]] | None:
     """Perturb an exact integer Total row sum in a PMC clinical table by >= 4."""
-    mut = copy.deepcopy(rec)
     cands: list[tuple[int, int, int, int, int]] = []
-    for t_idx, tbl in enumerate(mut.get("tables", [])):
+    for t_idx, tbl in enumerate(rec.get("tables", [])):
         rows = tbl.get("rows", [])
         if len(rows) < 4:
             continue
@@ -280,34 +353,37 @@ def _perturb_pmc_arithmetic_sum(rec: dict[str, object], rng: random.Random) -> t
                     block = []
                 else:
                     block.append(val)
-    if not cands:
-        return None
 
-    t_idx, r_idx, c_idx, true_val, comp_sum = rng.choice(cands)
-    tbl = mut["tables"][t_idx]
-    delta = rng.choice([-7, -4, 4, 7, 11])
-    if true_val + delta <= 0:
-        delta = abs(delta)
-    bad_val = Decimal(true_val + delta)
-    bad_cell = format_like_original(tbl["rows"][r_idx][c_idx], bad_val)
-    tbl["rows"][r_idx][c_idx] = bad_cell
-    col_hdr = join_col_header(tbl["headers"], c_idx) or f"Col {c_idx + 1}"
-    return mut, "", [
-        {
-            "error_type": "ARITHMETIC_SUM",
-            "claim_text": f"{tbl['rows'][r_idx][0].strip()} ({col_hdr}): {bad_cell}",
-            "reported_value": float(bad_val),
-            "computed_value": float(comp_sum),
-            "tolerance": 0.0,
-        }
-    ]
+    rng.shuffle(cands)
+    for t_idx, r_idx, c_idx, true_val, comp_sum in cands:
+        mut = copy.deepcopy(rec)
+        tbl = mut["tables"][t_idx]
+        delta = rng.choice([-7, -4, 4, 7, 11])
+        if true_val + delta <= 0:
+            delta = abs(delta)
+        bad_val = Decimal(true_val + delta)
+        bad_cell = format_like_original(tbl["rows"][r_idx][c_idx], bad_val)
+        tbl["rows"][r_idx][c_idx] = bad_cell
+        col_hdr = join_col_header(tbl["headers"], c_idx) or f"Col {c_idx + 1}"
+        claim = f"{tbl['rows'][r_idx][0].strip()} ({col_hdr}): {bad_cell}"
+        if not _only_intended_findings(mut, claim):
+            continue
+        return mut, "", [
+            {
+                "error_type": "ARITHMETIC_SUM",
+                "claim_text": claim,
+                "reported_value": float(bad_val),
+                "computed_value": float(comp_sum),
+                "tolerance": 0.0,
+            }
+        ]
+    return None
 
 
 def _perturb_pmc_percentage(rec: dict[str, object], rng: random.Random) -> tuple[dict[str, object], str, list[dict[str, object]]] | None:
     """Perturb p in a verified n (p%) cell so reported percentage is off by >= 8 pp."""
-    mut = copy.deepcopy(rec)
     cands: list[tuple[int, int, int, float, float]] = []
-    for t_idx, tbl in enumerate(mut.get("tables", [])):
+    for t_idx, tbl in enumerate(rec.get("tables", [])):
         headers, rows = tbl.get("headers", []), tbl.get("rows", [])
         if not headers or not rows or is_row_percentage_table(headers, rows):
             continue
@@ -330,28 +406,41 @@ def _perturb_pmc_percentage(rec: dict[str, object], rng: random.Random) -> tuple
                 expected = 100.0 * n_val / denom
                 if abs(p_val - expected) <= 1.0:
                     cands.append((t_idx, r_idx, c_idx, p_val, expected))
-    if not cands:
-        return None
 
-    t_idx, r_idx, c_idx, p_orig, expected = rng.choice(cands)
-    tbl = mut["tables"][t_idx]
-    m_cell = N_PCT_CELL_RE.match(tbl["rows"][r_idx][c_idx])
-    dp = count_decimal_places(m_cell.group(4))
-    shift = rng.choice([8.4, 12.5, 16.0])
-    bad_p = round(p_orig + shift if p_orig + shift <= 95.0 else max(1.0, p_orig - shift), dp)
-    bad_p_str = f"{bad_p:.{dp}f}" if dp > 0 else str(int(bad_p))
-    bad_cell = f"{m_cell.group(1)}{m_cell.group(2)}{m_cell.group(3)}{bad_p_str}{m_cell.group(5)}"
-    tbl["rows"][r_idx][c_idx] = bad_cell
-    col_hdr = join_col_header(tbl["headers"], c_idx) or f"Col {c_idx + 1}"
-    return mut, "", [
-        {
-            "error_type": "PERCENTAGE_OR_RATIO",
-            "claim_text": f"{tbl['rows'][r_idx][0].strip()} ({col_hdr}): {bad_cell.strip()}",
-            "reported_value": float(bad_p),
-            "computed_value": round(expected, 4),
-            "tolerance": 1.0,
-        }
-    ]
+    rng.shuffle(cands)
+    for t_idx, r_idx, c_idx, p_orig, expected in cands:
+        mut = copy.deepcopy(rec)
+        tbl = mut["tables"][t_idx]
+        m_cell = N_PCT_CELL_RE.match(tbl["rows"][r_idx][c_idx])
+        dp = count_decimal_places(m_cell.group(4))
+        shift = rng.choice([8.4, 12.5, 16.0])
+        bad_p = round(p_orig + shift if p_orig + shift <= 95.0 else max(1.0, p_orig - shift), dp)
+        bad_p_str = f"{bad_p:.{dp}f}" if dp > 0 else str(int(bad_p))
+        bad_cell = f"{m_cell.group(1)}{m_cell.group(2)}{m_cell.group(3)}{bad_p_str}{m_cell.group(5)}"
+        tbl["rows"][r_idx][c_idx] = bad_cell
+        col_hdr = join_col_header(tbl["headers"], c_idx) or f"Col {c_idx + 1}"
+        claim = f"{tbl['rows'][r_idx][0].strip()} ({col_hdr}): {bad_cell.strip()}"
+        if not _only_intended_findings(mut, claim):
+            continue
+        return mut, "", [
+            {
+                "error_type": "PERCENTAGE_OR_RATIO",
+                "claim_text": claim,
+                "reported_value": float(bad_p),
+                "computed_value": round(expected, 4),
+                "tolerance": 1.0,
+            }
+        ]
+    return None
+
+
+def _sample_inconsistent_p(p_min: float, p_max: float, p_true: float, rng: random.Random) -> str | None:
+    """Sample a reported p string that clearly contradicts the half-ULP p interval in the opposite significance band."""
+    for _ in range(32):
+        bad = f"{rng.uniform(0.11, 0.89):.2f}" if p_true < 0.05 else f"{rng.uniform(0.0005, 0.0095):.{rng.choice([3, 4])}f}"
+        if check_p_contradiction((p_min, p_max), "=", bad)[0]:
+            return bad
+    return None
 
 
 def _perturb_pmc_stat_consistency(rec: dict[str, object], rng: random.Random) -> tuple[dict[str, object], str, list[dict[str, object]]] | None:
@@ -359,7 +448,7 @@ def _perturb_pmc_stat_consistency(rec: dict[str, object], rng: random.Random) ->
     prose = str(rec.get("results_prose") or "")
     if not prose:
         return None
-    candidates: list[tuple[re.Match[str], float]] = []
+    candidates: list[tuple[str, re.Match[str], float, float, float]] = []
     for test_type, pattern in STAT_PATTERNS:
         for match in pattern.finditer(prose):
             gd = match.groupdict()
@@ -375,24 +464,28 @@ def _perturb_pmc_stat_consistency(rec: dict[str, object], rng: random.Random) ->
                 continue
             if op in (">", "≥") and p_max <= p_orig:
                 continue
-            candidates.append((match, p_true))
-    if not candidates:
-        return None
+            candidates.append((test_type, match, p_min, p_max, p_true))
 
-    match, p_true = rng.choice(candidates)
-    bad_p_str = "0.42" if p_true < 0.05 else "0.003"
-    replacement = f"{match.group('prefix').rstrip()} = {bad_p_str}"
-    mut = copy.deepcopy(rec)
-    mut["results_prose"] = prose[: match.start()] + replacement + prose[match.end() :]
-    return mut, "", [
-        {
+    rng.shuffle(candidates)
+    for test_type, match, p_min, p_max, p_true in candidates:
+        bad_p_str = _sample_inconsistent_p(p_min, p_max, p_true, rng)
+        if bad_p_str is None:
+            continue
+        replacement = f"{match.group('prefix').rstrip()} = {bad_p_str}"
+        mut = copy.deepcopy(rec)
+        mut["results_prose"] = prose[: match.start()] + replacement + prose[match.end() :]
+        finding: dict[str, object] = {
             "error_type": "STAT_CONSISTENCY",
             "claim_text": replacement,
             "reported_value": float(bad_p_str),
             "computed_value": round(p_true, 6),
             "tolerance": 0.01,
         }
-    ]
+        if test_type in ("t", "z", "r"):
+            # Symmetric tests are also reported one-tailed; the consistency check accepts either tail.
+            finding["alt_computed_values"] = [round(p_true / 2.0, 6)]
+        return mut, "", [finding]
+    return None
 
 
 def _build_audit_item(
@@ -433,6 +526,8 @@ def _build_audit_item(
                 "pmcid",
                 "pmid",
                 "journal_issn",
+                "journal_key",
+                "journal_title",
                 "pub_year",
                 "has_ulp_rounding_trap",
                 "has_reconciliation_trap",
@@ -472,9 +567,8 @@ def _build_sec_ulp_trap(rec: dict[str, object], rng: random.Random) -> dict[str,
             if not audit_sec_statement_totals(mut["rows"])["passed"]:
                 continue
             footnotes = list(mut.get("footnotes", []))
-            note = "Amounts may not sum exactly due to rounding."
             if not any("rounding" in str(fn).lower() for fn in footnotes):
-                footnotes.append(note)
+                footnotes.append(ROUNDING_NOTE)
             mut["footnotes"] = footnotes
             mut["has_ulp_rounding_trap"] = True
             return mut
@@ -485,6 +579,42 @@ def _is_trap_doc(rec: dict[str, object]) -> bool:
     return bool(rec.get("has_ulp_rounding_trap") or rec.get("has_reconciliation_trap") or rec.get("has_itt_pp_trap"))
 
 
+def _read_jsonl(path: Path | None) -> list[dict[str, object]]:
+    if path is None or not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _split_identity_keys(records: list[dict[str, object]]) -> dict[str, set[str]]:
+    """Entity keys that must never be shared between train and test: SEC CIK and company, PMC journal and PMID."""
+    keys: dict[str, set[str]] = {"cik": set(), "company_name": set(), "journal_key": set(), "journal_title": set(), "pmid": set()}
+    for rec in records:
+        for field in keys:
+            val = str(rec.get(field) or "").strip().lower()
+            if val:
+                keys[field].add(val)
+    return keys
+
+
+def require_disjoint_splits(records: list[dict[str, object]], holdout: list[dict[str, object]]) -> None:
+    """Raise when this build's records share a CIK, company, journal or PMID with the other split's records."""
+    mine, other = _split_identity_keys(records), _split_identity_keys(holdout)
+    overlaps = {field: sorted(mine[field] & other[field])[:10] for field in mine if mine[field] & other[field]}
+    if overlaps:
+        raise ValueError(f"Train/test leakage: shared entity keys {overlaps}; rebuild the raw splits with disjoint keys.")
+
+
+def _organic_origin(org: dict[str, object]) -> str:
+    """Manually verified organic rows are labeled as such; automatic or unverified ones keep their own origin."""
+    if org.get("verified_manual") is True:
+        return "organic_verified_manual"
+    return str(org.get("origin") or "organic_candidate")
+
+
+def _has_rounding_note(rec: dict[str, object]) -> bool:
+    return any("rounding" in str(fn).lower() for fn in rec.get("footnotes", []))
+
+
 def build_audit_dataset(
     sec_jsonl: Path | None,
     pmc_jsonl: Path | None,
@@ -492,12 +622,18 @@ def build_audit_dataset(
     out_jsonl: Path,
     clean_ratio: float = 0.4,
     seed: int = 42,
+    disjoint_from: list[Path] | None = None,
 ) -> dict[str, object]:
     """Build balanced CLEAN / ERROR_FOUND audit dataset across 4 prompt wrappers."""
     rng = random.Random(seed)
-    sec_rows = [json.loads(l) for l in sec_jsonl.read_text().splitlines() if l.strip()] if sec_jsonl and sec_jsonl.exists() else []
-    pmc_rows = [json.loads(l) for l in pmc_jsonl.read_text().splitlines() if l.strip()] if pmc_jsonl and pmc_jsonl.exists() else []
-    org_rows = [json.loads(l) for l in organic_jsonl.read_text().splitlines() if l.strip()] if organic_jsonl and organic_jsonl.exists() else []
+    sec_rows, pmc_rows, org_rows = _read_jsonl(sec_jsonl), _read_jsonl(pmc_jsonl), _read_jsonl(organic_jsonl)
+
+    all_records = sec_rows + pmc_rows + [org["record"] for org in org_rows]
+    splits = {str(r.get("split")) for r in all_records}
+    if len(splits) > 1:
+        raise ValueError(f"Inputs mix splits {sorted(splits)}; build train_val and test from separate files.")
+    if disjoint_from:
+        require_disjoint_splits(all_records, [r for path in disjoint_from for r in _read_jsonl(path)])
 
     organic_pmc_ids = {r["doc_id"] for r in org_rows}
     clean_pmc_pool = [r for r in pmc_rows if r["doc_id"] not in organic_pmc_ids and not mine_pmc_record(r)]
@@ -536,30 +672,46 @@ def build_audit_dataset(
         wrapper_idx += 1
         return w
 
-    error_items: list[dict[str, object]] = []
+    # Each entry keeps (item, record, narrative) so SEC items can be re-rendered with the balancing footnote.
+    error_entries: list[tuple[dict[str, object], dict[str, object], str]] = []
     for org in org_rows:
         item = _build_audit_item(
             doc_id=f"{org['doc_id']}__organic",
             rec=org["record"],
             wrapper=_next_wrapper(),
-            origin="organic_candidate",
+            origin=_organic_origin(org),
             verdict="ERROR_FOUND",
             findings=org["ground_truth"]["findings"],
         )
         if item is not None:
-            error_items.append(item)
+            error_entries.append((item, org["record"], ""))
 
-    sec_mutators = (_perturb_sec_arithmetic_sum, _perturb_sec_unit_or_sign, _perturb_sec_percentage, _perturb_sec_cross_table)
+    # Table mutations come first for SEC: few statements have the verified blocks they need, and narrative-only
+    # errors on the rest would otherwise make "has no narrative" a CLEAN tell.
+    sec_table_mutators = (_perturb_sec_arithmetic_sum, _perturb_sec_sign_flip)
+    sec_narrative_mutators = (_perturb_sec_unit_scale, _perturb_sec_percentage, _perturb_sec_cross_table)
     pmc_mutators = (_perturb_pmc_arithmetic_sum, _perturb_pmc_percentage, _perturb_pmc_stat_consistency)
+    narrative_kind_of = {
+        _perturb_sec_unit_scale: "summary_note",
+        _perturb_sec_percentage: "mdna",
+        _perturb_sec_cross_table: "segment_xref",
+    }
 
+    sec_error_kinds: list[str | None] = []
     unperturbed_survivors: list[dict[str, object]] = []
     for idx, rec in enumerate(perturb_pool):
-        mutators = sec_mutators if rec["source"] == "sec_edgar" else pmc_mutators
-        rotated = mutators[idx % len(mutators) :] + mutators[: idx % len(mutators)]
+        if rec["source"] == "sec_edgar":
+            k, j = idx % 2, idx % 3
+            rotated = sec_table_mutators[k:] + sec_table_mutators[:k] + sec_narrative_mutators[j:] + sec_narrative_mutators[:j]
+        else:
+            k = idx % len(pmc_mutators)
+            rotated = pmc_mutators[k:] + pmc_mutators[:k]
         result = None
+        used = None
         for mutator in rotated:
             result = mutator(rec, rng)
             if result is not None:
+                used = mutator
                 break
         if result is None:
             unperturbed_survivors.append(rec)
@@ -574,14 +726,22 @@ def build_audit_dataset(
             findings=findings,
             narrative_addon=narrative_addon,
         )
-        if item is not None:
-            error_items.append(item)
+        if item is None:
+            continue
+        error_entries.append((item, mut_rec, narrative_addon))
+        if rec["source"] == "sec_edgar":
+            sec_error_kinds.append(narrative_kind_of.get(used) if narrative_addon else None)
 
-    max_clean_allowed = max(1, round(len(error_items) * clean_ratio / max(0.05, 1.0 - clean_ratio)))
+    # CLEAN SEC items draw narrative kinds from the error items' own mix, so a narrative section predicts no label.
+    rng.shuffle(sec_error_kinds)
+    clean_kind_cycle = sec_error_kinds or [None]
+    clean_sec_seen = 0
+
+    max_clean_allowed = max(1, round(len(error_entries) * clean_ratio / max(0.05, 1.0 - clean_ratio)))
     clean_pool = reserved_clean + unperturbed_survivors
-    clean_items: list[dict[str, object]] = []
+    clean_entries: list[tuple[dict[str, object], dict[str, object], str]] = []
     for idx, rec in enumerate(clean_pool):
-        if len(clean_items) >= max_clean_allowed:
+        if len(clean_entries) >= max_clean_allowed:
             break
         item_rec = rec
         origin = "clean_trap" if _is_trap_doc(rec) else "clean"
@@ -590,6 +750,13 @@ def build_audit_dataset(
             if ulp_rec is not None:
                 item_rec = ulp_rec
                 origin = "clean_ulp_trap"
+        narrative = ""
+        if item_rec["source"] == "sec_edgar":
+            kind = clean_kind_cycle[clean_sec_seen % len(clean_kind_cycle)]
+            clean_sec_seen += 1
+            if kind is not None:
+                fallbacks = [kind] + [k for k in ("summary_note", "mdna", "segment_xref") if k != kind]
+                narrative = next((n for k in fallbacks if (n := _true_sec_narrative(item_rec, k, rng))), "")
         item = _build_audit_item(
             doc_id=f"{item_rec['doc_id']}__clean_{idx}",
             rec=item_rec,
@@ -597,11 +764,70 @@ def build_audit_dataset(
             origin=origin,
             verdict="CLEAN",
             findings=[],
+            narrative_addon=narrative,
         )
         if item is not None:
-            clean_items.append(item)
+            clean_entries.append((item, item_rec, narrative))
 
-    items = error_items + clean_items
+    # Kinds a statement cannot support leave CLEAN items short of the error items' narrative rate; top them up (or
+    # trim) to the same count, so narrative presence carries no label.
+    sec_error_narrative_rate = (sum(k is not None for k in sec_error_kinds) / len(sec_error_kinds)) if sec_error_kinds else 0.0
+    clean_sec_idx = [i for i, (_, rec, _) in enumerate(clean_entries) if rec["source"] == "sec_edgar"]
+    n_target = round(sec_error_narrative_rate * len(clean_sec_idx))
+    with_narr = [i for i in clean_sec_idx if clean_entries[i][2]]
+    without = [i for i in clean_sec_idx if not clean_entries[i][2]]
+    rng.shuffle(with_narr)
+    rng.shuffle(without)
+    if len(with_narr) > n_target:
+        changes = [(i, "") for i in with_narr[: len(with_narr) - n_target]]
+    else:
+        changes = []
+        for i in without:
+            if len(with_narr) + len(changes) >= n_target:
+                break
+            kinds = ["summary_note", "mdna", "segment_xref"]
+            rng.shuffle(kinds)
+            narrative = next((n for k in kinds if (n := _true_sec_narrative(clean_entries[i][1], k, rng))), "")
+            if narrative:
+                changes.append((i, narrative))
+    for i, narrative in changes:
+        item, rec, _ = clean_entries[i]
+        rebuilt = _build_audit_item(
+            doc_id=item["id"], rec=rec, wrapper=item["wrapper"], origin=item["origin"], verdict="CLEAN", findings=[],
+            narrative_addon=narrative,
+        )
+        if rebuilt is not None:
+            clean_entries[i] = (rebuilt, rec, narrative)
+
+    # Give SEC error items the rounding footnote at the CLEAN SEC rate (ARITHMETIC_SUM items first), so the note
+    # itself predicts no label: a > 2 ULP error stays an error under any rounding.
+    clean_sec = [rec for _, rec, _ in clean_entries if rec["source"] == "sec_edgar"]
+    sec_error_idx = [i for i, (_, rec, _) in enumerate(error_entries) if rec["source"] == "sec_edgar"]
+    clean_note_rate = (sum(_has_rounding_note(r) for r in clean_sec) / len(clean_sec)) if clean_sec else 0.0
+    n_note_target = round(clean_note_rate * len(sec_error_idx))
+    n_note_have = sum(_has_rounding_note(error_entries[i][1]) for i in sec_error_idx)
+    candidates = [i for i in sec_error_idx if not _has_rounding_note(error_entries[i][1])]
+    rng.shuffle(candidates)
+    candidates.sort(
+        key=lambda i: not any(f["error_type"] == "ARITHMETIC_SUM" for f in error_entries[i][0]["ground_truth"]["findings"])
+    )
+    for i in candidates[: max(0, n_note_target - n_note_have)]:
+        item, rec, narrative = error_entries[i]
+        noted = copy.deepcopy(rec)
+        noted["footnotes"] = list(noted.get("footnotes", [])) + [ROUNDING_NOTE]
+        rebuilt = _build_audit_item(
+            doc_id=item["id"],
+            rec=noted,
+            wrapper=item["wrapper"],
+            origin=item["origin"],
+            verdict="ERROR_FOUND",
+            findings=item["ground_truth"]["findings"],
+            narrative_addon=narrative,
+        )
+        if rebuilt is not None:
+            error_entries[i] = (rebuilt, noted, narrative)
+
+    items = [item for item, _, _ in error_entries] + [item for item, _, _ in clean_entries]
     rng.shuffle(items)
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
     with out_jsonl.open("w", encoding="utf-8") as fh:
@@ -610,11 +836,12 @@ def build_audit_dataset(
 
     summary: dict[str, object] = {
         "total": len(items),
-        "clean": len(clean_items),
-        "error_found": len(error_items),
+        "clean": len(clean_entries),
+        "error_found": len(error_entries),
         "by_origin": {},
         "by_error_type": {},
         "by_wrapper": {},
+        "sec_label_balance": sec_label_balance(items),
     }
     for x in items:
         summary["by_origin"][x["origin"]] = summary["by_origin"].get(x["origin"], 0) + 1
@@ -623,6 +850,23 @@ def build_audit_dataset(
             et = f["error_type"]
             summary["by_error_type"][et] = summary["by_error_type"].get(et, 0) + 1
     return summary
+
+
+_NARRATIVE_MARKERS = ("In the accompanying summary note", "Management Discussion:", "Segment Summary Cross-Reference:")
+
+
+def sec_label_balance(items: list[dict[str, object]]) -> dict[str, dict[str, float]]:
+    """Per-label share of SEC items carrying a narrative template or the rounding footnote (label-tell check)."""
+    out: dict[str, dict[str, float]] = {}
+    for verdict in ("CLEAN", "ERROR_FOUND"):
+        sub = [x for x in items if x["source"] == "sec_edgar" and x["ground_truth"]["verdict"] == verdict]
+        n = max(1, len(sub))
+        out[verdict] = {
+            "count": len(sub),
+            "narrative_rate": round(sum(any(m in x["document_text"] for m in _NARRATIVE_MARKERS) for x in sub) / n, 4),
+            "rounding_note_rate": round(sum(ROUNDING_NOTE in x["document_text"] for x in sub) / n, 4),
+        }
+    return out
 
 
 def parse_args() -> argparse.Namespace:
@@ -634,6 +878,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--out-jsonl", type=Path, required=True)
     parser.add_argument("--clean-ratio", type=float, default=0.4)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--disjoint-from",
+        type=Path,
+        nargs="*",
+        default=None,
+        help="Raw JSONLs of the other split; the build fails on any shared CIK, company, journal or PMID.",
+    )
     return parser.parse_args()
 
 
@@ -648,6 +899,7 @@ def main() -> None:
         out_jsonl=args.out_jsonl,
         clean_ratio=args.clean_ratio,
         seed=args.seed,
+        disjoint_from=args.disjoint_from,
     )
     logger.info("Audit dataset built: %s", summary)
 
