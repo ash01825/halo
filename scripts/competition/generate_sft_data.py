@@ -17,7 +17,6 @@ from pathlib import Path
 from openai import OpenAI
 
 from scripts.competition.protocol import (
-    MISSING_CODE_RESULT,
     RUN_PYTHON_TOOL,
     SYSTEM_PROMPT,
     append_retry_instruction,
@@ -27,6 +26,7 @@ from scripts.competition.protocol import (
     build_sft_row,
     build_turn1_messages,
     extract_tool_call_code,
+    validate_tool_call_messages,
 )
 from scripts.competition.python_sandbox import run_python_sandbox
 from scripts.competition.verifier import check_ast_grounding, score_audit_response
@@ -45,6 +45,10 @@ _TEACHER_STEERING_ADDENDUM = (
     "lo - 0.5*ulp <= rep <= hi + 0.5*ulp. Respect footnotes explaining rounding (e.g. unrounded EPS inputs).\n"
     "- Narrative/cross-table checks: Match each narrative figure to its exact corresponding line item row in the table "
     "(not merely the grand total), so reported_value and computed_value reflect the exact mismatched item.\n"
+    "- Clinical n (p%) & Total sums: Check n (p%) against the column header N (allowing +-0.5 of displayed decimal "
+    "place for benign rounding) and verify Total arm sums.\n"
+    "- Clinical statistical tests: Verify explicit (t, F, chi2, r, z) + df against reported p using scipy.stats "
+    "(two-sided, plus one-sided for t/z/r when ambiguous).\n"
     "- Turn 2: State a concise factual summary strictly from stdout (no extra tool calls), and end with one "
     "fenced ```json``` block matching the required schema."
 )
@@ -142,6 +146,7 @@ def generate_single_trajectory(
         code: str | None = None
         native = False
         retried = False
+        malformed_tool = False
         turn2_extra_call = False
         truncated = False
         t1_comp_toks = 0
@@ -165,14 +170,19 @@ def generate_single_trajectory(
                 }
                 continue
 
-            native = is_nat1 or bool(wire1)
-            code = code1
-            exec_res = (
-                run_python_sandbox(code1, timeout_sec=5.0, max_output_bytes=4096)
-                if code1 is not None
-                else dict(MISSING_CODE_RESULT)
-            )
+            native = is_nat1 and len(wire1) == 1
             asst1 = assistant_message(getattr(msg1, "content", None), wire1)
+            if not native or code1 is None or validate_tool_call_messages([asst1]) is not None:
+                last_diag = {
+                    "id": item["id"],
+                    "attempt": attempt,
+                    "accepted": False,
+                    "reject_reason": "malformed_turn1_tool_call",
+                    "truncated": truncated,
+                }
+                continue
+            code = code1
+            exec_res = run_python_sandbox(code1, timeout_sec=5.0, max_output_bytes=4096)
             append_tool_exchange(api_messages, asst1, exec_res, tc_id1)
             append_tool_exchange(clean_messages, dict(asst1), exec_res, tc_id1)
 
@@ -188,18 +198,15 @@ def generate_single_trajectory(
                 wire1b = _wire_tool_calls(msg1b)
                 code_b, tc_id_b, is_nat_b = extract_tool_call_code(msg1b)
                 if code_b is not None or wire1b:
-                    res_b = (
-                        run_python_sandbox(code_b, timeout_sec=5.0, max_output_bytes=4096)
-                        if code_b is not None
-                        else dict(MISSING_CODE_RESULT)
-                    )
                     asst1b = assistant_message(getattr(msg1b, "content", None), wire1b)
-                    append_tool_exchange(api_messages, asst1b, res_b, tc_id_b)
-                    append_tool_exchange(clean_messages, dict(asst1b), res_b, tc_id_b)
-                    exec_res = res_b
-                    if code_b is not None:
+                    if not is_nat_b or code_b is None or len(wire1b) != 1 or validate_tool_call_messages([asst1b]) is not None:
+                        malformed_tool = True
+                    else:
+                        res_b = run_python_sandbox(code_b, timeout_sec=5.0, max_output_bytes=4096)
+                        append_tool_exchange(api_messages, asst1b, res_b, tc_id_b)
+                        append_tool_exchange(clean_messages, dict(asst1b), res_b, tc_id_b)
+                        exec_res = res_b
                         code = code_b
-                    native = native and (is_nat_b or bool(wire1b))
                 elif (getattr(msg1b, "content", None) or "").strip():
                     asst1b_txt = assistant_message(getattr(msg1b, "content", None))
                     api_messages.append(asst1b_txt)
@@ -241,8 +248,13 @@ def generate_single_trajectory(
         score = score_audit_response(turn2_text, item["ground_truth"], grounded=bool(grounding["grounded"]))
 
         reject_reason: str | None = None
+        tc_msg_err = validate_tool_call_messages(clean_messages)
         if truncated:
             reject_reason = "truncated"
+        elif malformed_tool:
+            reject_reason = "malformed_turn1_tool_call"
+        elif tc_msg_err is not None:
+            reject_reason = f"malformed_tool_call:{tc_msg_err}"
         elif not native:
             reject_reason = "non_native_tool_call"
         elif turn2_extra_call:
@@ -310,7 +322,7 @@ def _sanitize_jsonl(path: Path) -> None:
         return
     clean_lines: list[str] = []
     dropped = 0
-    for line in raw.splitlines():
+    for line in raw.split("\n"):
         if not line.strip():
             continue
         try:
@@ -334,7 +346,7 @@ def _load_existing_ids(paths: list[Path]) -> set[str]:
     for p in paths:
         if not p.exists():
             continue
-        for line in p.read_text(encoding="utf-8").splitlines():
+        for line in p.read_text(encoding="utf-8").split("\n"):
             if not line.strip():
                 continue
             try:
@@ -372,7 +384,7 @@ def run_generation(
     if not api_key:
         raise RuntimeError("NEBIUS_API_KEY environment variable is required.")
 
-    items = [json.loads(line) for line in input_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    items = [json.loads(line) for line in input_jsonl.read_text(encoding="utf-8").split("\n") if line.strip()]
     if ids:
         wanted = set(ids)
         items = [r for r in items if str(r.get("id")) in wanted]
@@ -435,13 +447,13 @@ def run_generation(
                 logger.info("Progress %d/%d (new_ok=%d, new_rej=%d)", idx, len(pending), new_accepted, new_rejected)
 
     ok_by_id: dict[str, dict[str, object]] = {}
-    for line in out_jsonl.read_text(encoding="utf-8").splitlines():
+    for line in out_jsonl.read_text(encoding="utf-8").split("\n"):
         if not line.strip():
             continue
         obj = json.loads(line)
         ok_by_id[str(obj.get("id"))] = obj
     rej_by_id: dict[str, dict[str, object]] = {}
-    for line in rejected_jsonl.read_text(encoding="utf-8").splitlines():
+    for line in rejected_jsonl.read_text(encoding="utf-8").split("\n"):
         if not line.strip():
             continue
         obj = json.loads(line)

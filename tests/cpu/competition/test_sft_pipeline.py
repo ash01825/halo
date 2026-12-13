@@ -10,7 +10,7 @@ import pytest
 from scripts.competition import build_sft_dataset as bld
 from scripts.competition import generate_sft_data as gen
 from scripts.competition.build_sft_dataset import build_sft_dataset
-from scripts.competition.protocol import SYSTEM_PROMPT, TOOLS_JSON
+from scripts.competition.protocol import MISSING_CODE_RESULT, SYSTEM_PROMPT, TOOLS_JSON, validate_tool_call_messages
 
 
 def _sample_audit_item(item_id: str = "item_clean_1", cik: str = "0000001234", verdict: str = "CLEAN") -> dict[str, object]:
@@ -228,7 +228,7 @@ def test_build_sft_dataset_schema_replay_and_disjoint_guard(tmp_path: Path) -> N
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": "Audit 142 + 158 = 300"},
-                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": "{}"}}]},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": json.dumps({"code": "print(300)"})}}]},
                 {"role": "tool", "tool_call_id": "c1", "content": "exit_code=0\nstdout:\n300"},
                 {"role": "user", "content": "Respond."},
                 {"role": "assistant", "content": _VALID_T2_CLEAN, "reasoning_content": "Checked."},
@@ -325,7 +325,7 @@ def test_build_sft_dataset_clean_ratio_cap_preserves_traps(tmp_path: Path) -> No
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": "Audit"},
-                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": "{}"}}]},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": json.dumps({"code": "print(500)"})}}]},
                 {"role": "tool", "tool_call_id": "c1", "content": "exit_code=0\nstdout:\n500"},
                 {"role": "user", "content": "Respond."},
                 {"role": "assistant", "content": content},
@@ -495,3 +495,179 @@ def test_resume_retries_api_errors_and_sanitizes_partial_line(tmp_path: Path, mo
     assert summary["accepted_count"] == 2
     assert summary["rejected_count"] == 1
     assert summary["total_processed"] == 3
+
+
+@pytest.mark.cpu
+def test_validate_tool_call_messages_rejects_malformed_and_missing_code() -> None:
+    bad_double = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "Audit"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "run_python", "arguments": json.dumps({"arguments": '{"code": "print(1)"}'})},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "exit_code=0"},
+        {"role": "assistant", "content": _VALID_T2_CLEAN},
+    ]
+    assert validate_tool_call_messages(bad_double) == "bad_tool_args_keys"
+
+    bad_multi = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": json.dumps({"code": "print(1)"})}},
+                {"id": "c2", "type": "function", "function": {"name": "run_python", "arguments": json.dumps({"code": "print(2)"})}},
+            ],
+        },
+        {"role": "assistant", "content": _VALID_T2_CLEAN},
+    ]
+    assert validate_tool_call_messages(bad_multi) == "expected_single_tool_call"
+
+    bad_missing_res = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": json.dumps({"code": "print(1)"})}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": f"exit_code=1\nstderr:\n{MISSING_CODE_RESULT['stderr']}"},
+        {"role": "assistant", "content": _VALID_T2_CLEAN},
+    ]
+    assert validate_tool_call_messages(bad_missing_res) == "missing_code_tool_result"
+
+
+@pytest.mark.cpu
+def test_generate_rejects_malformed_turn1a_without_retry() -> None:
+    item = _sample_audit_item()
+    # Provide only 1 response; if Turn-1b were called it would pop from an empty list and crash.
+    client = _FakeClient(
+        [
+            _make_choice(
+                tool_calls=[
+                    {
+                        "id": "bad_1",
+                        "name": "run_python",
+                        "arguments": json.dumps({"arguments": json.dumps({"code": _VALID_PY})}),
+                    }
+                ],
+                finish_reason="tool_calls",
+            )
+        ]
+    )
+    accepted, diag = gen.generate_single_trajectory(
+        client, item, "Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B", max_attempts=1
+    )
+    assert accepted is None
+    assert diag["reject_reason"] == "malformed_turn1_tool_call"
+    assert len(client.calls) == 1
+
+
+@pytest.mark.cpu
+def test_build_sft_dataset_drops_malformed_and_upsamples_pmc(tmp_path: Path) -> None:
+    train_raw = tmp_path / "train_sft.jsonl"
+    val_raw = tmp_path / "val_sft.jsonl"
+    out_dir = tmp_path / "out_pmc"
+
+    err_t2 = (
+        'Mismatch.\n```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "ARITHMETIC_SUM", '
+        '"claim_text": "500", "reported_value": 510, "computed_value": 500, "tolerance": 0.5}]}\n```'
+    )
+
+    def _row(rid: str, source: str, key: str, content: str, args_dict: dict[str, object]) -> dict[str, object]:
+        meta = {"cik": key, "company_name": key} if source == "sec_edgar" else {"pmcid": key, "journal_key": key}
+        return {
+            "id": rid,
+            "source": source,
+            "origin": "clean" if "CLEAN" in content else "perturbed",
+            "metadata": meta,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": "Audit"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": json.dumps(args_dict)}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "exit_code=0\nstdout:\n500"},
+                {"role": "user", "content": "Respond."},
+                {"role": "assistant", "content": content},
+            ],
+            "tools": TOOLS_JSON,
+        }
+
+    train_rows = [
+        _row("sec_1", "sec_edgar", "c1", err_t2, {"code": "print(500)"}),
+        _row("sec_2", "sec_edgar", "c2", err_t2, {"code": "print(500)"}),
+        _row("sec_bad", "sec_edgar", "c_bad", err_t2, {"arguments": "bad"}),
+        _row("pmc_err_1", "pmc_oa", "PMC1", err_t2, {"code": "print(500)"}),
+        _row("pmc_err_2", "pmc_oa", "PMC2", err_t2, {"code": "print(500)"}),
+        _row("pmc_cln_1", "pmc_oa", "PMC3", _VALID_T2_CLEAN, {"code": "print(500)"}),
+        _row("pmc_cln_2", "pmc_oa", "PMC4", _VALID_T2_CLEAN, {"code": "print(500)"}),
+    ]
+    val_rows = [
+        _row("val_ok", "pmc_oa", "PMC_V1", _VALID_T2_CLEAN, {"code": "print(500)"}),
+        _row("val_bad", "sec_edgar", "c_vbad", err_t2, {"arguments": "bad"}),
+    ]
+    train_raw.write_text("\n".join(json.dumps(r) for r in train_rows) + "\n", encoding="utf-8")
+    val_raw.write_text("\n".join(json.dumps(r) for r in val_rows) + "\n", encoding="utf-8")
+
+    stats = build_sft_dataset(
+        train_sft_jsonl=train_raw,
+        val_sft_jsonl=val_raw,
+        out_dir=out_dir,
+        target_clean_ratio=0.0,
+        pmc_error_upsample=2.0,
+        pmc_clean_upsample=1.5,
+        skip_replay=True,
+    )
+    assert stats["train_dropped_malformed_tool_call"] == 1
+    assert stats["val_dropped_malformed_tool_call"] == 1
+    # Train: 2 sec + (2*2=4 pmc_err) + (round(2*1.5)=3 pmc_cln) = 9 total, 3 upsampled added
+    assert stats["train_pmc_upsampled_added"] == 3
+    assert stats["train_audit"] == 9
+    assert stats["val_total"] == 1
+
+
+@pytest.mark.cpu
+def test_build_sft_dataset_tokenizer_fail_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bld, "AutoTokenizer", None)
+    valid_row = {
+        "id": "x1",
+        "source": "sec_edgar",
+        "origin": "clean",
+        "metadata": {"cik": "001", "company_name": "Co 001"},
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": "Audit"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": json.dumps({"code": "print(1)"})}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "exit_code=0\nstdout:\n1"},
+            {"role": "user", "content": "Respond."},
+            {"role": "assistant", "content": _VALID_T2_CLEAN},
+        ],
+        "tools": TOOLS_JSON,
+    }
+    train_raw = tmp_path / "t.jsonl"
+    train_raw.write_text(json.dumps(valid_row) + "\n", encoding="utf-8")
+    with pytest.raises(ImportError, match="transformers is required"):
+        build_sft_dataset(
+            train_sft_jsonl=train_raw,
+            val_sft_jsonl=None,
+            out_dir=tmp_path / "out",
+            tokenizer_id="fake/nemotron",
+            skip_replay=True,
+        )

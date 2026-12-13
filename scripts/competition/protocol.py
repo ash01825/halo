@@ -191,3 +191,44 @@ def extract_tool_call_code(message: object) -> tuple[str | None, str | None, boo
     if m_py and m_py[-1].strip():
         return m_py[-1], None, False
     return None, None, False
+
+
+def validate_tool_call_messages(messages: list[dict[str, object]]) -> str | None:
+    """Return None if every assistant tool call in `messages` is valid single-call `run_python`, else an error tag."""
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            return "message_not_dict"
+        role = msg.get("role")
+        if role == "tool":
+            if MISSING_CODE_RESULT["stderr"] in str(msg.get("content") or ""):
+                return "missing_code_tool_result"
+            continue
+        if role != "assistant":
+            continue
+        tcs = msg.get("tool_calls")
+        if not tcs:
+            continue
+        if len(messages) >= 2 and idx == len(messages) - 1:
+            return "final_assistant_has_tool_calls"
+        if not isinstance(tcs, list) or len(tcs) != 1:
+            return "expected_single_tool_call"
+        tc = tcs[0]
+        if not isinstance(tc, dict) or tc.get("type") != "function":
+            return "bad_tool_call_type"
+        fn = tc.get("function")
+        if not isinstance(fn, dict) or fn.get("name") != "run_python":
+            return "bad_tool_name"
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                return "bad_tool_args_json"
+        else:
+            args = raw_args
+        if not isinstance(args, dict) or set(args.keys()) != {"code"}:
+            return "bad_tool_args_keys"
+        code = args.get("code")
+        if not isinstance(code, str) or not code.strip():
+            return "empty_tool_code"
+    return None
