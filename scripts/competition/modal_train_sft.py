@@ -25,7 +25,8 @@ SFT_MODEL_REPO_DEFAULT = "ash01825/nemotron-3.5-lightning-auditor-sft"
 MAX_TOKENS_DEFAULT = 16384
 
 _LOCAL_COMP_DIR = Path(__file__).resolve().parent
-_LOCAL_TESTS_COMP_DIR = _LOCAL_COMP_DIR.parents[1] / "tests" / "cpu" / "competition"
+_REPO_ROOT = _LOCAL_COMP_DIR.parents[1] if len(_LOCAL_COMP_DIR.parents) > 1 else _LOCAL_COMP_DIR
+_LOCAL_TESTS_COMP_DIR = _REPO_ROOT / "tests" / "cpu" / "competition"
 _REMOTE_CONFIG_PATH = "/opt/halo_sft/sft_nemotron_lightning_ep4_lora.yaml"
 _CHECKPOINT_STEP_RE = re.compile(r"^checkpoint-(\d+)$")
 STAGE1_OUTPUT_DIR_DEFAULT = "/mnt/halo/checkpoints/nemotron-3.5-lightning-sft-stage1"
