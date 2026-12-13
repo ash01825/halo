@@ -461,10 +461,14 @@ def build_sft_dataset(
             raise ImportError("huggingface_hub is required for --push-to-hub")
         api = HfApi()
         api.create_repo(repo_id=push_to_hub, repo_type="dataset", private=True, exist_ok=True)
-        for fname in ("train.jsonl", "val.jsonl", "dataset_stats.json"):
+        for fname, repo_path in (
+            ("train.jsonl", "train.jsonl"),
+            ("val.jsonl", "val.jsonl"),
+            ("dataset_stats.json", "metadata/dataset_stats.json"),
+        ):
             fpath = out_dir / fname
             if fpath.exists() and fpath.stat().st_size > 0:
-                api.upload_file(path_or_fileobj=str(fpath), path_in_repo=fname, repo_id=push_to_hub, repo_type="dataset")
+                api.upload_file(path_or_fileobj=str(fpath), path_in_repo=repo_path, repo_id=push_to_hub, repo_type="dataset")
         logger.info("Uploaded SFT dataset to private HF repo %s", push_to_hub)
 
     return stats
