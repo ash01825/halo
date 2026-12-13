@@ -36,24 +36,24 @@ merge_expert_lora_on_save: true
 packing: true
 max_length: 16384
 
-# --- Training schedule (bs=1 x ga=2 x dp=4 = 8 packed 16k rows = 131k tokens/step) ---
+# --- Training schedule (bs=1 x ga=1 x dp=4 = 4 packed 16k rows = 65.5k tokens/step) ---
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
-gradient_accumulation_steps: 2
+gradient_accumulation_steps: 1
 num_train_epochs: 2.0
 seed: 42
 
 # --- Optimizer & LR schedule ---
-learning_rate: 8.0e-05
+learning_rate: 6.0e-05
 weight_decay: 0.01
 lr_scheduler_type: cosine
-warmup_steps: 10
+warmup_steps: 12
 
 # --- Checkpointing & evaluation ---
 eval_strategy: steps
 eval_steps: 25
 save_strategy: epoch
-save_total_limit: 1
+save_total_limit: 2
 save_only_model: true
 output_dir: /mnt/halo/checkpoints/nemotron-3.5-lightning-sft-stage1
 push_to_hub: false

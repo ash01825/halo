@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -83,7 +84,12 @@ vllm_image = (
     secrets=[modal.Secret.from_name("huggingface-secret")],
     timeout=1800,
 )
-def prepare_eval_and_parity(mode: str, model_id: str, dataset_repo: str) -> dict[str, object]:
+def prepare_eval_and_parity(
+    mode: str,
+    model_id: str,
+    dataset_repo: str,
+    dataset_filename: str = "audit_test.jsonl",
+) -> dict[str, object]:
     """Stage eval JSONLs on the volume and compute 5-row Halo token IDs for parity_smoke."""
     from datasets import load_dataset  # noqa: PLC0415
     from huggingface_hub import hf_hub_download  # noqa: PLC0415
@@ -91,13 +97,15 @@ def prepare_eval_and_parity(mode: str, model_id: str, dataset_repo: str) -> dict
 
     if render_chat_template is None or tokenize_rendered is None or chat_template_kwargs is None:
         raise RuntimeError("halo.data rendering helpers are unavailable inside hopper_image")
+    if Path(dataset_filename).name != dataset_filename:
+        raise ValueError(f"dataset_filename must be a bare filename, got {dataset_filename!r}")
 
     volume.reload()
     eval_dir = Path("/mnt/halo/evals")
     eval_dir.mkdir(parents=True, exist_ok=True)
 
-    audit_path = eval_dir / "audit_test.jsonl"
-    downloaded = hf_hub_download(repo_id=dataset_repo, filename="audit_test.jsonl", repo_type="dataset")
+    audit_path = eval_dir / dataset_filename
+    downloaded = hf_hub_download(repo_id=dataset_repo, filename=dataset_filename, repo_type="dataset")
     shutil.copyfile(downloaded, audit_path)
 
     if mode == "full_eval":
@@ -171,8 +179,20 @@ def prepare_eval_and_parity(mode: str, model_id: str, dataset_repo: str) -> dict
     secrets=[modal.Secret.from_name("huggingface-secret")],
     timeout=7200,
 )
-def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
+def run_modal_eval(
+    mode: str,
+    model_id: str,
+    seed: int,
+    dataset_filename: str = "audit_test.jsonl",
+    tag: str = "",
+) -> dict[str, object]:
     """Boot vLLM on 1x H200 and run parity_smoke or full_eval."""
+    if Path(dataset_filename).name != dataset_filename:
+        raise ValueError(f"dataset_filename must be a bare filename, got {dataset_filename!r}")
+    safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", tag).strip("_")
+    tag_suffix = f"_{safe_tag}" if safe_tag else ""
+    audit_dataset_path = str(Path("/mnt/halo/evals") / dataset_filename)
+
     volume.reload()
 
     for sub in ("hf", "hf/hub", "hf/datasets", "evals"):
@@ -288,7 +308,7 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
                     "--model",
                     model_id,
                     "--dataset",
-                    "/mnt/halo/evals/audit_test.jsonl",
+                    audit_dataset_path,
                     "--seed",
                     str(seed),
                     "--max-items",
@@ -305,15 +325,15 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
                 check=True,
             )
             audit_smoke = json.loads(smoke_json.read_text(encoding="utf-8"))
-            full_out_path = Path(f"/mnt/halo/evals/parity_smoke_seed{seed}.json")
-            full_results = {**results, "audit_smoke": audit_smoke}
+            full_out_path = Path(f"/mnt/halo/evals/parity_smoke{tag_suffix}_seed{seed}.json")
+            full_results = {**results, "dataset_filename": dataset_filename, "audit_smoke": audit_smoke}
             full_out_path.write_text(json.dumps(full_results, indent=2), encoding="utf-8")
             results["audit_smoke_summary"] = audit_smoke["summary"]
             results["volume_result_file"] = full_out_path.name
 
         elif mode == "full_eval":
-            audit_json = Path(f"/mnt/halo/evals/audit_eval_seed{seed}.json")
-            retention_json = Path(f"/mnt/halo/evals/retention_eval_seed{seed}.json")
+            audit_json = Path(f"/mnt/halo/evals/audit_eval{tag_suffix}_seed{seed}.json")
+            retention_json = Path(f"/mnt/halo/evals/retention_eval{tag_suffix}_seed{seed}.json")
             subprocess.run(
                 [
                     "python3",
@@ -324,7 +344,7 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
                     "--model",
                     model_id,
                     "--dataset",
-                    "/mnt/halo/evals/audit_test.jsonl",
+                    audit_dataset_path,
                     "--seed",
                     str(seed),
                     "--concurrency",
@@ -368,8 +388,13 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
             )
             audit_eval = json.loads(audit_json.read_text(encoding="utf-8"))
             retention_eval = json.loads(retention_json.read_text(encoding="utf-8"))
-            full_out_path = Path(f"/mnt/halo/evals/full_eval_seed{seed}.json")
-            full_results = {**results, "audit_eval": audit_eval, "retention_eval": retention_eval}
+            full_out_path = Path(f"/mnt/halo/evals/full_eval{tag_suffix}_seed{seed}.json")
+            full_results = {
+                **results,
+                "dataset_filename": dataset_filename,
+                "audit_eval": audit_eval,
+                "retention_eval": retention_eval,
+            }
             full_out_path.write_text(json.dumps(full_results, indent=2), encoding="utf-8")
             results["audit_summary"] = audit_eval["summary"]
             results["retention_summary"] = {k: retention_eval[k] for k in ("gsm8k", "ifeval")}
@@ -395,18 +420,31 @@ def main(
     mode: str = "parity_smoke",
     model_id: str = MODEL_ID_DEFAULT,
     dataset_repo: str = EVAL_DATASET_DEFAULT,
+    dataset_filename: str = "audit_test.jsonl",
+    tag: str = "",
     seed: int = 42,
     out_dir: str = "",
 ) -> None:
-    """Launch Step 1F Modal parity smoke check or full Base Gate 1 eval."""
+    """Launch Modal parity smoke check or full Gate 1/2/3 eval."""
     if mode not in {"parity_smoke", "full_eval"}:
         raise ValueError(f"Unsupported mode {mode!r}; expected 'parity_smoke' or 'full_eval'")
 
     out_root = Path(out_dir) if out_dir else (Path.home() / "halo_audit_data/step1f")
     out_root.mkdir(parents=True, exist_ok=True)
 
-    prepare_eval_and_parity.spawn(mode=mode, model_id=model_id, dataset_repo=dataset_repo).get()
-    res = run_modal_eval.spawn(mode=mode, model_id=model_id, seed=seed).get()
+    prepare_eval_and_parity.spawn(
+        mode=mode,
+        model_id=model_id,
+        dataset_repo=dataset_repo,
+        dataset_filename=dataset_filename,
+    ).get()
+    res = run_modal_eval.spawn(
+        mode=mode,
+        model_id=model_id,
+        seed=seed,
+        dataset_filename=dataset_filename,
+        tag=tag,
+    ).get()
 
     vol_file = str(res["volume_result_file"])
     out_path = out_root / vol_file

@@ -779,7 +779,16 @@ def test_locate_merged_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         fake_modal.Secret = _FakeObj()
         monkeypatch.setitem(sys.modules, "modal", fake_modal)
 
-    from scripts.competition.modal_train_sft import locate_merged_export  # noqa: PLC0415
+    from scripts.competition.modal_train_sft import UPLOAD_IGNORE_PATTERNS, locate_merged_export  # noqa: PLC0415
+
+    assert {
+        "log/*",
+        "resume_adapter/**",
+        "resume_adapter.json",
+        "trainer_state.json",
+        "training_args.bin",
+        "moe_expert_token_counts.json",
+    }.issubset(set(UPLOAD_IGNORE_PATTERNS))
 
     def _write_export(target: Path, shard_name: str = "model-00001-of-00001.safetensors", write_shard: bool = True) -> None:
         target.mkdir(parents=True, exist_ok=True)
@@ -813,3 +822,7 @@ def test_locate_merged_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     _write_export(broken_dir, write_shard=False)
     with pytest.raises(RuntimeError, match="missing shards"):
         locate_merged_export(broken_dir)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

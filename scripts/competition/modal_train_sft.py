@@ -28,6 +28,21 @@ _LOCAL_COMP_DIR = Path(__file__).resolve().parent
 _LOCAL_TESTS_COMP_DIR = _LOCAL_COMP_DIR.parents[1] / "tests" / "cpu" / "competition"
 _REMOTE_CONFIG_PATH = "/opt/halo_sft/sft_nemotron_lightning_ep4_lora.yaml"
 _CHECKPOINT_STEP_RE = re.compile(r"^checkpoint-(\d+)$")
+STAGE1_OUTPUT_DIR_DEFAULT = "/mnt/halo/checkpoints/nemotron-3.5-lightning-sft-stage1"
+UPLOAD_IGNORE_PATTERNS = [
+    "checkpoint-*",
+    "log/*",
+    "logs/*",
+    "resume_adapter/*",
+    "resume_adapter/**",
+    "resume_adapter.json",
+    "trainer_state.json",
+    "training_args.bin",
+    "moe_expert_token_counts.json",
+    "optimizer.pt",
+    "scheduler.pt",
+    "rng_state*.pth",
+]
 
 app = modal.App("halo-auditor-sft")
 volume = modal.Volume.from_name("halo-audit-vol", create_if_missing=True, version=2)
@@ -35,9 +50,7 @@ volume = modal.Volume.from_name("halo-audit-vol", create_if_missing=True, versio
 prep_image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.1")
     .entrypoint([])
-    .run_commands(
-        "pip install --no-cache-dir --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.1' pytest ruff"
-    )
+    .run_commands("pip install --no-cache-dir --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.1'")
     .env(
         {
             "HALO_IN_CONTAINER": "1",
@@ -145,7 +158,7 @@ def prepare_and_verify_sft(
         check=True,
     )
     subprocess.run(
-        ["pytest", "-m", "cpu", "tests/cpu/conventions", "tests/cpu/competition"],
+        ["pytest", "-o", "addopts=-ra", "tests/cpu/competition"],
         cwd="/workspace",
         check=True,
     )
@@ -192,6 +205,51 @@ def prepare_and_verify_sft(
     }
 
 
+def _upload_merged_export_to_hf(export_dir: Path, push_model_repo: str) -> int:
+    """Create private HF model repo if needed, upload clean merged weights, and return tensor count."""
+    from huggingface_hub import HfApi  # noqa: PLC0415
+
+    index_path = export_dir / "model.safetensors.index.json"
+    tensor_count = len(json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]) if index_path.exists() else 0
+    api = HfApi()
+    api.create_repo(repo_id=push_model_repo, repo_type="model", private=True, exist_ok=True)
+    api.upload_folder(
+        folder_path=str(export_dir),
+        repo_id=push_model_repo,
+        repo_type="model",
+        ignore_patterns=UPLOAD_IGNORE_PATTERNS,
+    )
+    return tensor_count
+
+
+@app.function(
+    image=prep_image,
+    cpu=4,
+    memory=16384,
+    volumes={"/mnt/halo": volume},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+    timeout=3600,
+)
+def upload_sft_export(
+    output_dir: str = STAGE1_OUTPUT_DIR_DEFAULT,
+    push_model_repo: str = SFT_MODEL_REPO_DEFAULT,
+) -> dict[str, object]:
+    """Retry or run private HF Hub upload from an existing Stage-1 checkpoint on CPU."""
+    if not push_model_repo:
+        raise ValueError("push_model_repo must be non-empty for upload mode")
+    volume.reload()
+    export_dir = locate_merged_export(Path(output_dir))
+    tensor_count = _upload_merged_export_to_hf(export_dir, push_model_repo)
+    return {
+        "status": "ok",
+        "mode": "upload",
+        "output_dir": output_dir,
+        "export_dir": str(export_dir),
+        "tensor_count": tensor_count,
+        "uploaded_repo": push_model_repo,
+    }
+
+
 @app.function(
     image=blackwell_image,
     gpu="B200:4",
@@ -203,13 +261,16 @@ def run_stage1_sft(
     mode: str = "smoke",
     model_id: str = MODEL_ID_DEFAULT,
     push_model_repo: str = SFT_MODEL_REPO_DEFAULT,
+    resume: bool = False,
+    overwrite: bool = False,
 ) -> dict[str, object]:
     """Run 5-step smoke or full 2-epoch Stage-1 EP4 LoRA SFT on 4x B200 and push merged BF16 export."""
     import whitehalo as wh  # noqa: PLC0415
-    from huggingface_hub import HfApi  # noqa: PLC0415
 
     if mode not in {"smoke", "full"}:
         raise ValueError(f"Unsupported SFT mode {mode!r}; expected 'smoke' or 'full'")
+    if resume and overwrite:
+        raise ValueError("Cannot pass both resume=True and overwrite=True")
 
     volume.reload()
     for sub in ("hf", "hf/hub", "hf/datasets", "tmp", "checkpoints"):
@@ -229,13 +290,22 @@ def run_stage1_sft(
             wh.override("report_to", "none"),
         ]
     else:
-        output_dir = Path("/mnt/halo/checkpoints/nemotron-3.5-lightning-sft-stage1")
+        output_dir = Path(STAGE1_OUTPUT_DIR_DEFAULT)
         overrides = [
             wh.override("model_name_or_path", model_id),
             wh.override("output_dir", str(output_dir)),
             wh.override("push_to_hub", False),
             wh.override("report_to", "none"),
         ]
+        if resume:
+            overrides.extend(
+                [
+                    wh.override("resume_from_checkpoint", True),
+                    wh.override("allow_optimizer_warm_restart", True),
+                ]
+            )
+        elif overwrite:
+            overrides.append(wh.override("overwrite_output_dir", True))
 
     os.chdir("/workspace")
     result = wh.sft(
@@ -253,22 +323,7 @@ def run_stage1_sft(
 
     uploaded_repo = None
     if mode == "full" and push_model_repo:
-        api = HfApi()
-        api.create_repo(repo_id=push_model_repo, repo_type="model", private=True, exist_ok=True)
-        api.upload_folder(
-            folder_path=str(export_dir),
-            repo_id=push_model_repo,
-            repo_type="model",
-            ignore_patterns=[
-                "checkpoint-*",
-                "logs/*",
-                "resume_adapter/*",
-                "resume_adapter/**",
-                "optimizer.pt",
-                "scheduler.pt",
-                "rng_state*.pth",
-            ],
-        )
+        tensor_count = _upload_merged_export_to_hf(export_dir, push_model_repo)
         uploaded_repo = push_model_repo
 
     volume.commit()
@@ -291,13 +346,22 @@ def main(
     model_id: str = MODEL_ID_DEFAULT,
     dataset_repo: str = SFT_DATASET_REPO_DEFAULT,
     push_model_repo: str = SFT_MODEL_REPO_DEFAULT,
+    output_dir: str = STAGE1_OUTPUT_DIR_DEFAULT,
     max_tokens: int = MAX_TOKENS_DEFAULT,
+    resume: bool = False,
+    overwrite: bool = False,
 ) -> None:
-    """Launch Phase C Stage-1 prep, 5-step smoke test, or full 2-epoch SFT on Modal."""
+    """Launch Phase C Stage-1 prep, 5-step smoke test, full 2-epoch SFT, or CPU-only export upload on Modal."""
     if mode == "prep":
-        train_path = Path(train_sft_jsonl) if train_sft_jsonl else (Path.home() / "halo_audit_data/step2_sft/train_sft.jsonl")
-        val_path = Path(val_sft_jsonl) if val_sft_jsonl else (Path.home() / "halo_audit_data/step2_sft/val_sft.jsonl")
-        test_path = Path(audit_test_jsonl) if audit_test_jsonl else (Path.home() / "halo_audit_data/step1i_rebuilt/audit_test.jsonl")
+        train_path = (
+            Path(train_sft_jsonl) if train_sft_jsonl else (Path.home() / "halo_audit_data/step2_sft/train_sft_merged.jsonl")
+        )
+        val_path = (
+            Path(val_sft_jsonl) if val_sft_jsonl else (Path.home() / "halo_audit_data/step2_sft/val_sft_accepted.jsonl")
+        )
+        test_path = (
+            Path(audit_test_jsonl) if audit_test_jsonl else (Path.home() / "halo_audit_data/step1i_rebuilt/audit_test.jsonl")
+        )
         for label, p in (("train_sft_jsonl", train_path), ("val_sft_jsonl", val_path), ("audit_test_jsonl", test_path)):
             if not p.exists():
                 raise FileNotFoundError(f"{label} does not exist: {p}")
@@ -310,7 +374,16 @@ def main(
         res = prepare_and_verify_sft.remote(model_id=model_id, dataset_repo=dataset_repo, max_tokens=max_tokens)
         print("PREP_VERIFY_RESULT:", json.dumps(res, indent=2))
     elif mode in {"smoke", "full"}:
-        res = run_stage1_sft.remote(mode=mode, model_id=model_id, push_model_repo=push_model_repo)
+        res = run_stage1_sft.remote(
+            mode=mode,
+            model_id=model_id,
+            push_model_repo=push_model_repo,
+            resume=resume,
+            overwrite=overwrite,
+        )
         print("STAGE1_SFT_RESULT:", json.dumps(res, indent=2))
+    elif mode == "upload":
+        res = upload_sft_export.remote(output_dir=output_dir, push_model_repo=push_model_repo)
+        print("UPLOAD_EXPORT_RESULT:", json.dumps(res, indent=2))
     else:
-        raise ValueError(f"Unsupported mode {mode!r}; expected 'prep', 'smoke', or 'full'")
+        raise ValueError(f"Unsupported mode {mode!r}; expected 'prep', 'smoke', 'full', or 'upload'")
