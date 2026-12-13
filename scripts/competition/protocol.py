@@ -90,9 +90,15 @@ def append_user_turn(messages: list[dict[str, object]], content: str) -> None:
         messages.append({"role": "user", "content": content})
 
 
-def assistant_message(content: str | None, tool_calls: list[dict[str, object]] | None = None) -> dict[str, object]:
+def assistant_message(
+    content: str | None,
+    tool_calls: list[dict[str, object]] | None = None,
+    reasoning_content: str | None = None,
+) -> dict[str, object]:
     """An assistant history turn: its visible content and, for a native call, wire-form tool calls."""
     out: dict[str, object] = {"role": "assistant", "content": content or ""}
+    if reasoning_content:
+        out["reasoning_content"] = reasoning_content
     if tool_calls:
         out["tool_calls"] = tool_calls
     return out
@@ -127,9 +133,13 @@ def append_turn2_instruction(messages: list[dict[str, object]]) -> None:
     append_user_turn(messages, TURN2_INSTRUCTION)
 
 
-def build_sft_row(messages: list[dict[str, object]], final_answer: str) -> dict[str, object]:
+def build_sft_row(
+    messages: list[dict[str, object]],
+    final_answer: str,
+    reasoning_content: str | None = None,
+) -> dict[str, object]:
     """A Stage-1 SFT row from the exact message list the evaluator sent at Turn 2, plus the final answer."""
-    return {"messages": [*messages, assistant_message(final_answer)], "tools": TOOLS_JSON}
+    return {"messages": [*messages, assistant_message(final_answer, reasoning_content=reasoning_content)], "tools": TOOLS_JSON}
 
 
 def build_parity_rows(items: list[dict[str, object]]) -> list[dict[str, object]]:

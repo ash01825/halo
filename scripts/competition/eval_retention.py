@@ -16,19 +16,30 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-_GSM8K_HASH_RE = re.compile(r"####\s*([-+]?\d[\d,]*(?:\.\d+)?)")
+_GSM8K_HASH_RE = re.compile(r"####\s*\*?\*?\s*([-+]?)\s*\$?\s*(\d[\d,]*(?:\.\d+)?)")
 _BOXED_RE = re.compile(r"\\boxed\{([^}]+)\}")
 _NUM_RE = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
 _SENTENCE_SPLIT_RE = re.compile(r"[.!?]+(?:\s+|$)")
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_think(text: str) -> str:
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    if "</think>" in cleaned.lower():
+        cleaned = re.split(r"</think>", cleaned, flags=re.IGNORECASE)[-1]
+    return cleaned.strip()
 
 
 def _extract_gsm8k_number(text: str) -> str | None:
-    for pattern in (_GSM8K_HASH_RE, _BOXED_RE):
-        matches = pattern.findall(text)
-        if matches:
-            num_m = _NUM_RE.findall(matches[-1])
-            if num_m:
-                return num_m[-1].replace(",", "")
+    hash_matches = _GSM8K_HASH_RE.findall(text)
+    if hash_matches:
+        sign, digits = hash_matches[-1]
+        return f"{sign}{digits}".replace(",", "")
+    boxed_matches = _BOXED_RE.findall(text)
+    if boxed_matches:
+        num_m = _NUM_RE.findall(boxed_matches[-1])
+        if num_m:
+            return num_m[-1].replace(",", "")
     nums = _NUM_RE.findall(text)
     return nums[-1].replace(",", "") if nums else None
 
@@ -101,7 +112,8 @@ def check_ifeval_constraint(response: str, instruction_id: str, kw: dict[str, ob
         sents = [s for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
         return _check_relation(len(sents), int(kw["num_sentences"]), str(kw["relation"]))
     if instruction_id == "length_constraints:number_paragraphs":
-        return len(_split_paragraphs(text)) == int(kw["num_paragraphs"])
+        paras = [p.strip() for p in re.split(r"\s?\*\*\*\s?", text) if p.strip()]
+        return len(paras) == int(kw["num_paragraphs"])
     if instruction_id == "length_constraints:nth_paragraph_first_word":
         paras = _split_paragraphs(text)
         n_idx = int(kw["nth_paragraph"]) - 1
@@ -144,12 +156,12 @@ def check_ifeval_constraint(response: str, instruction_id: str, kw: dict[str, ob
         bullets = re.findall(r"(?m)^\s*(?:\*|-)\s+\S+", text)
         return len(bullets) == int(kw["num_bullets"])
     if instruction_id == "detectable_format:number_highlighted_sections":
-        highlights = re.findall(r"\*[^*\n]+\*", text)
+        highlights = re.findall(r"\*\*[^*\n]+\*\*|\*[^*\n]+\*", text)
         return len(highlights) >= int(kw["num_highlights"])
     if instruction_id == "detectable_format:multiple_sections":
         splitter = str(kw["section_spliter"])
-        parts = [p for p in re.split(rf"\b{re.escape(splitter)}\b", text) if p.strip()]
-        return len(parts) >= int(kw["num_sections"])
+        sections = re.findall(rf"\s?{re.escape(splitter)}\s?\d+\s?", text)
+        return len(sections) >= int(kw["num_sections"])
     if instruction_id == "detectable_format:title":
         return bool(re.search(r"<<[^<>\n]+>>", text))
     if instruction_id == "detectable_format:constrained_response":
@@ -192,7 +204,8 @@ def _query_completion(
             seed=seed,
         )
         choice = resp.choices[0]
-        return (getattr(choice.message, "content", None) or ""), str(getattr(choice, "finish_reason", None) or "")
+        raw_content = getattr(choice.message, "content", None) or ""
+        return _strip_think(raw_content), str(getattr(choice, "finish_reason", None) or "")
     except Exception as exc:
         logger.warning("API error during retention eval: %s", exc)
         return None, "error"
@@ -281,7 +294,7 @@ def eval_ifeval(
                 truncated_count += 1
             results = [
                 check_ifeval_constraint(resp, iid, kw)
-                for iid, kw in zip(row["instruction_id_list"], row["kwargs"])
+                for iid, kw in zip(row["instruction_id_list"], row["kwargs"], strict=True)
             ]
             inst_total += len(results)
             inst_pass += sum(1 for ok in results if ok)

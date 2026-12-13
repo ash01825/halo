@@ -14,7 +14,7 @@ try:
 except ImportError:
     hf_hub_download = None
 
-from scripts.competition.protocol import (
+from scripts.competition.protocol import (  # noqa: E402
     MISSING_CODE_RESULT,
     RUN_PYTHON_TOOL,
     append_retry_instruction,
@@ -24,8 +24,8 @@ from scripts.competition.protocol import (
     build_turn1_messages,
     extract_tool_call_code,
 )
-from scripts.competition.python_sandbox import run_python_sandbox
-from scripts.competition.verifier import check_ast_grounding, parse_verdict_json, score_audit_response
+from scripts.competition.python_sandbox import run_python_sandbox  # noqa: E402
+from scripts.competition.verifier import check_ast_grounding, parse_verdict_json, score_audit_response  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -141,10 +141,16 @@ def _evaluate_single_item(
                     messages.append(assistant_message(log[-1]["content"]))
             append_turn2_instruction(messages)
             msg2 = _chat(client, model, messages, turn2_max_tokens, seed, "turn2", log)
-            _, res2, _ = _run_tool_turn(messages, msg2, native_only=True)
+            code2, res2, native2 = _run_tool_turn(messages, msg2, native_only=True)
             turn2_text = log[-1]["content"]
             if res2 is not None:
                 turn2_extra_call = True
+                if code2 is not None and res2.get("exit_code") == 0 and (
+                    code is None
+                    or exec_res.get("exit_code") != 0
+                    or not check_ast_grounding(code, doc_text, exec_res)["grounded"]
+                ):
+                    code, exec_res, native = code2, res2, native2
                 _chat(client, model, messages, turn2_max_tokens, seed, "turn2_final", log, tool_choice="none")
                 # Keep a verdict the Turn-2 reply already gave beside its extra call if the final answer has none.
                 if parse_verdict_json(log[-1]["content"])[0] is not None or parse_verdict_json(turn2_text)[0] is None:
@@ -168,7 +174,7 @@ def _evaluate_single_item(
         "origin": item["origin"],
         "wrapper": item["wrapper"],
         "length_bucket": item["length_bucket"],
-        "has_ulp_trap": bool(item["origin"] == "clean_ulp_trap" or item.get("metadata", {}).get("has_ulp_rounding_trap")),
+        "has_ulp_trap": bool(item["origin"] == "clean_ulp_trap" or (item.get("metadata") or {}).get("has_ulp_rounding_trap")),
         "native_tool_call": native,
         "retried": retried,
         "turn2_extra_call": turn2_extra_call,

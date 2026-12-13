@@ -1,6 +1,7 @@
 """Modal runner for Halo<->vLLM token-ID parity and Nemotron-3.5-Lightning H200 evals."""
 
 import copy
+from functools import partial
 import json
 import os
 import shutil
@@ -21,16 +22,18 @@ if len(Path(__file__).resolve().parents) > 2:
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
 
-from scripts.competition.protocol import build_parity_rows
-from scripts.competition.python_sandbox import run_python_sandbox
+from scripts.competition.protocol import build_parity_rows  # noqa: E402
+from scripts.competition.python_sandbox import run_python_sandbox  # noqa: E402
 
 try:
     from halo.data.chat_render import render_chat_template, tokenize_rendered
     from halo.data.conversation import chat_template_kwargs
+    from halo.data.pipeline.prompt_completion import render_prompt_completions
 except ImportError:
     render_chat_template = None
     tokenize_rendered = None
     chat_template_kwargs = None
+    render_prompt_completions = None
 
 MODEL_ID_DEFAULT = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
 EVAL_DATASET_DEFAULT = "ash01825/halo-audit-eval"
@@ -138,6 +141,25 @@ def prepare_eval_and_parity(mode: str, model_id: str, dataset_repo: str) -> dict
         parity_path.write_text(json.dumps({"parity_rows": parity_rows, "halo_parity": halo_parity}), encoding="utf-8")
         out["parity_count"] = len(halo_parity)
 
+        # Verify Offline GRPO render_prompt_completions prefix invariant on Turn-1 and Turn-2 rows.
+        if render_prompt_completions is not None and parity_rows:
+            render_fn = partial(
+                render_chat_template,
+                tokenizer,
+                **chat_template_kwargs(
+                    parity_rows[0], interleaved_thinking=False, tools_field="tools", reasoning_effort_field=None
+                ),
+            )
+            turn1_prompt = parity_rows[0]["messages"]
+            turn1_comp = [{"role": "assistant", "content": '{"verdict": "CLEAN", "findings": []}'}]
+            render_prompt_completions(render_fn, turn1_prompt, [("completions", turn1_comp)])
+            multi_rows = [r for r in parity_rows if r["kind"] == "multiturn"]
+            if multi_rows:
+                turn2_prompt = multi_rows[0]["messages"]
+                turn2_comp = [{"role": "assistant", "content": '```json\n{"verdict": "CLEAN", "findings": []}\n```'}]
+                render_prompt_completions(render_fn, turn2_prompt, [("completions", turn2_comp)])
+            out["offline_grpo_prefix_invariant"] = "ok"
+
     volume.commit()
     return out
 
@@ -172,11 +194,11 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
         "--reasoning-parser",
         "nemotron_v3",
         "--max-model-len",
-        "40960",
+        "65536",
         "--gpu-memory-utilization",
         "0.88",
     ]
-    os.environ["HALO_SANDBOX_PYTHON"] = "/opt/sandbox_venv/bin/python"
+    os.environ["AUDIT_SANDBOX_PYTHON"] = "/opt/sandbox_venv/bin/python"
     log_path = Path("/mnt/halo/evals/vllm_serve.log")
     log_fh = log_path.open("w", encoding="utf-8")
     proc: subprocess.Popen[bytes] | None = None
@@ -228,7 +250,7 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
                 with urllib.request.urlopen(req, timeout=30.0) as resp:
                     vllm_tokens = json.loads(resp.read().decode("utf-8"))["tokens"]
                 halo_tokens = halo_item["halo_token_ids"]
-                diff_count = sum(1 for a, b in zip(vllm_tokens, halo_tokens) if a != b) + abs(len(vllm_tokens) - len(halo_tokens))
+                diff_count = sum(1 for a, b in zip(vllm_tokens, halo_tokens, strict=False) if a != b) + abs(len(vllm_tokens) - len(halo_tokens))
                 parity_report.append(
                     {
                         "id": row["id"],
@@ -239,6 +261,9 @@ def run_modal_eval(mode: str, model_id: str, seed: int) -> dict[str, object]:
                     }
                 )
             results["parity"] = parity_report
+            mismatches = [r for r in parity_report if r["token_diff"] != 0]
+            if mismatches:
+                raise RuntimeError(f"vLLM<->Halo token-ID parity failed: {mismatches}")
 
             # 2. Verify Linux container sandbox RLIMIT_AS compatibility for heavy numerical libs.
             sandbox_checks = {}

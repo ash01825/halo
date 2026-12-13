@@ -72,20 +72,42 @@ def extract_s3_key_from_url(s3_url: str) -> str | None:
     return s3_url[len(prefix) :].split("?", 1)[0]
 
 
+_BLOCK_TAGS = frozenset({"p", "label", "title", "break", "li", "div", "fn"})
+_NEG_EXP_SUP_RE = re.compile(r"^[-−]\d+$")
+
+
+def _append_sup_if_math(parts: list[str], node: etree._Element) -> None:
+    sup_txt = "".join(node.itertext()).strip()
+    tail_prefix = "".join(parts).rstrip()
+    if sup_txt == "2" and tail_prefix.endswith(("χ", "X", "x", "chi", "Chi")):
+        parts.append("2")
+    elif _NEG_EXP_SUP_RE.match(sup_txt):
+        parts.append(f"^{sup_txt}")
+
+
 def _extract_clean_element_text(elem: etree._Element) -> str:
-    """Extract element text while stripping inline xref/sup footnote markers."""
+    """Extract element text while stripping inline xref/sup footnote markers (preserving math exponents)."""
     parts: list[str] = []
 
     def _walk(node: etree._Element) -> None:
         tag = etree.QName(node).localname if isinstance(node.tag, str) else ""
-        if tag in ("sup", "xref"):
+        if tag == "sup":
+            _append_sup_if_math(parts, node)
             if node.tail:
                 parts.append(node.tail)
             return
+        if tag == "xref":
+            if node.tail:
+                parts.append(node.tail)
+            return
+        if tag in _BLOCK_TAGS and parts and not parts[-1].endswith((" ", "\n")):
+            parts.append(" ")
         if node.text:
             parts.append(node.text)
         for child in node:
             _walk(child)
+        if tag in _BLOCK_TAGS and parts and not parts[-1].endswith((" ", "\n")):
+            parts.append(" ")
         if node.tail:
             parts.append(node.tail)
 
@@ -147,7 +169,7 @@ def _parse_jats_tables(root: etree._Element) -> list[dict[str, object]]:
         foot_el = tw.find("table-wrap-foot")
         footnotes = []
         if foot_el is not None:
-            fn_txt = re.sub(r"\s+", " ", "".join(foot_el.itertext())).strip()
+            fn_txt = re.sub(r"\s+", " ", " ".join(foot_el.itertext())).strip()
             if fn_txt:
                 footnotes.append(fn_txt)
 
@@ -169,7 +191,12 @@ def _extract_clean_prose_text(elem: etree._Element) -> str:
 
     def _walk(node: etree._Element) -> None:
         tag = etree.QName(node).localname if isinstance(node.tag, str) else ""
-        if tag in ("table-wrap", "fig", "sup", "tex-math", "annotation", "annotation-xml"):
+        if tag in ("table-wrap", "fig", "tex-math", "annotation", "annotation-xml"):
+            if node.tail:
+                parts.append(node.tail)
+            return
+        if tag == "sup":
+            _append_sup_if_math(parts, node)
             if node.tail:
                 parts.append(node.tail)
             return
@@ -189,10 +216,14 @@ def _extract_clean_prose_text(elem: etree._Element) -> str:
             if node.tail:
                 parts.append(node.tail)
             return
+        if tag in _BLOCK_TAGS and parts and not parts[-1].endswith((" ", "\n")):
+            parts.append(" ")
         if node.text:
             parts.append(node.text)
         for child in node:
             _walk(child)
+        if tag in _BLOCK_TAGS and parts and not parts[-1].endswith((" ", "\n")):
+            parts.append(" ")
         if node.tail:
             parts.append(node.tail)
 

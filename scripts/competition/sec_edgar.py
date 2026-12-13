@@ -11,7 +11,8 @@ import zlib
 from pathlib import Path
 
 import requests
-from bs4 import BeautifulSoup, Tag
+from lxml import etree
+from lxml import html as lxml_html
 
 from scripts.competition.numeric_parsing import (
     audit_sec_statement_totals,
@@ -28,13 +29,14 @@ _ARCHIVES_BASE_URL = "https://www.sec.gov/Archives/edgar/data"
 
 _MAX_REQ_INTERVAL_SEC = 0.16  # <= 6.25 req/s, safely below SEC's 10 req/s ceiling
 _CURRENCY_SCALE_RE = re.compile(
-    r"\$\s+in\s+(thousands|millions|billions|ones|dollars)\b",
+    r"\$\s*in\s+(thousands|millions|billions|ones|dollars)\b",
     re.IGNORECASE,
 )
 _UNIT_SCALE_RE = re.compile(
-    r"\b(?:amounts?\s+in|in)\s+(thousands|millions|billions|ones|dollars)\b",
+    r"(?<!shares\s)\b(?:amounts?\s+in|in)\s+(thousands|millions|billions|ones|dollars)\b",
     re.IGNORECASE,
 )
+_SHARES_SCALE_RE = re.compile(r"\bshares\s+in\s+(?:thousands|millions|billions)\b", re.IGNORECASE)
 _RECONCILIATION_RE = re.compile(
     r"\b(?:non-gaap|adjusted\s+ebitda|adjusted\s+net|reconciliation|as\s+reported|pro\s+forma)\b",
     re.IGNORECASE,
@@ -113,24 +115,25 @@ class _RateLimitedSecClient:
             return None
 
 
-def _clean_cell_text(cell: Tag) -> str:
+def _clean_cell_text(cell: lxml_html.HtmlElement) -> str:
     """Extract normalized cell text (after superscript tags have been decomposed)."""
-    text = re.sub(r"\s+", " ", cell.get_text(" ", strip=True)).strip()
+    text = re.sub(r"\s+", " ", " ".join(cell.itertext())).strip()
     return re.sub(r"\s*\[\d+\]\s*$", "", text).strip()
 
 
-def _extract_raw_row_cells(tr: Tag) -> list[tuple[str, int, int]]:
+def _extract_raw_row_cells(tr: lxml_html.HtmlElement) -> list[tuple[str, int, int]]:
     """Extract (text, colspan, rowspan) tuples from an HTML table row."""
     return [
         (_clean_cell_text(cell), parse_span_attr(cell.get("colspan")), parse_span_attr(cell.get("rowspan")))
-        for cell in tr.find_all(["th", "td"], recursive=False)
+        for cell in tr.xpath("./th | ./td")
     ]
 
 
 def _detect_unit_scale(text_blobs: list[str]) -> str:
-    for regex in (_CURRENCY_SCALE_RE, _UNIT_SCALE_RE):
-        for blob in text_blobs:
-            match = regex.search(blob)
+    for blob in text_blobs:
+        cleaned = _SHARES_SCALE_RE.sub("", blob)
+        for regex in (_CURRENCY_SCALE_RE, _UNIT_SCALE_RE):
+            match = regex.search(cleaned)
             if match:
                 return f"in {match.group(1).lower()}"
     return "unspecified"
@@ -138,25 +141,30 @@ def _detect_unit_scale(text_blobs: list[str]) -> str:
 
 def _parse_statement_html(html: str) -> dict[str, object] | None:
     """Parse an SEC FilingSummary statement R*.htm table into structured headers, rows, footnotes."""
-    soup = BeautifulSoup(html, "lxml")
-    report_table = soup.find("table", class_="report") or soup.find("table")
+    try:
+        doc = lxml_html.fromstring(html)
+    except (etree.ParserError, ValueError):
+        return None
+    report_tables = doc.xpath(".//table[contains(concat(' ', normalize-space(@class), ' '), ' report ')]")
+    report_table = report_tables[0] if report_tables else (doc.xpath(".//table")[0] if doc.xpath(".//table") else None)
     if report_table is None:
         return None
-    for sup in report_table.find_all("sup"):
-        sup.decompose()
+    for sup in report_table.xpath(".//sup"):
+        sup.drop_tree()
 
     raw_headers: list[list[tuple[str, int, int]]] = []
     raw_rows: list[list[tuple[str, int, int]]] = []
-    for tr in report_table.find_all("tr"):
-        if tr.find_parent("table") is not report_table:
+    for tr in report_table.xpath(".//tr"):
+        parent_tables = tr.xpath("ancestor::table[1]")
+        if not parent_tables or parent_tables[0] is not report_table:
             continue
         cells = _extract_raw_row_cells(tr)
         if not any(text for text, _, _ in cells):
             continue
-        has_th = bool(tr.find("th", recursive=False))
-        tr_classes = " ".join(tr.get("class", [])).lower()
+        has_th = bool(tr.xpath("./th"))
+        tr_classes = (tr.get("class") or "").lower()
         has_body_numbers = any(parse_financial_number(text) is not None for text, _, _ in cells[1:])
-        if not raw_rows and (has_th or "rh" in tr_classes or not has_body_numbers):
+        if not raw_rows and (has_th or "rh" in tr_classes or (not raw_headers and not has_body_numbers)):
             raw_headers.append(cells)
             continue
         raw_rows.append(cells)
@@ -176,8 +184,12 @@ def _parse_statement_html(html: str) -> dict[str, object] | None:
 
     # Collect footnotes from outer table/div notes if present.
     footnotes: list[str] = []
-    for fn_tag in soup.select("div.footnote, table.outerFootnotes tr, div#footnotes p"):
-        txt = re.sub(r"\s+", " ", fn_tag.get_text(" ", strip=True)).strip()
+    for fn_tag in doc.xpath(
+        ".//div[contains(concat(' ', normalize-space(@class), ' '), ' footnote ')]"
+        " | .//table[contains(concat(' ', normalize-space(@class), ' '), ' outerFootnotes ')]//tr"
+        " | .//div[@id='footnotes']//p"
+    ):
+        txt = re.sub(r"\s+", " ", " ".join(fn_tag.itertext())).strip()
         if txt and txt not in footnotes:
             footnotes.append(txt)
 
@@ -272,7 +284,7 @@ def extract_sec_statements(
             dates = recent.get("filingDate", [])
             accessions = recent.get("accessionNumber", [])
 
-            for form, fdate, acc in zip(forms, dates, accessions):
+            for form, fdate, acc in zip(forms, dates, accessions, strict=False):
                 if cik_docs >= max_docs_per_cik or counts[cik_bucket_split] >= max_docs_per_split:
                     break
                 if form not in ("10-K", "10-Q"):

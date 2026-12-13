@@ -22,8 +22,18 @@ _SWAP_TOLERANT_TYPES = frozenset({"CROSS_TABLE", "UNIT_OR_SIGN"})
 _SCALE_EXPONENTS = (0, -3, 3, -6, 6, -9, 9)
 _PCT_SCALE_EXPONENTS = (0, -2, 2, -3, 3, -6, 6, -9, 9)
 
+_EXPLICIT_JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _HAS_DIGIT_RE = re.compile(r"\d")
+
+
+def _strip_think(text: str) -> str:
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    if "</think>" in cleaned.lower():
+        parts = re.split(r"</think>", cleaned, flags=re.IGNORECASE)
+        cleaned = parts[-1]
+    return cleaned.strip()
 
 
 def _is_finite_number(val: object) -> bool:
@@ -40,8 +50,12 @@ def parse_verdict_json(response_text: str) -> tuple[dict[str, object] | None, st
     if not response_text or not response_text.strip():
         return None, "empty_response"
 
-    matches = _FENCED_JSON_RE.findall(response_text)
-    raw = matches[-1] if matches else response_text.strip()
+    cleaned = _strip_think(response_text)
+    if not cleaned:
+        return None, "empty_response"
+    explicit = _EXPLICIT_JSON_FENCE_RE.findall(cleaned)
+    matches = explicit if explicit else _FENCED_JSON_RE.findall(cleaned)
+    raw = matches[-1] if matches else cleaned
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
@@ -108,7 +122,8 @@ _COMPUTE_CALLS = frozenset(
     {
         "sum", "fsum", "prod", "mean", "median", "stdev", "std", "var", "sf", "cdf", "ppf", "isf", "quantize",
         "ttest_ind", "ttest_ind_from_stats", "ttest_rel", "ttest_1samp", "chi2_contingency", "fisher_exact",
-        "pearsonr", "spearmanr", "f_oneway", "binomtest", "cumsum", "diff",
+        "odds_ratio", "relative_risk", "chisquare", "mannwhitneyu", "wilcoxon", "linregress",
+        "pearsonr", "spearmanr", "f_oneway", "binomtest", "cumsum", "diff", "isclose", "allclose",
     }
 )
 _ARITH_OPS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)
@@ -190,18 +205,31 @@ def _bindings(tree: ast.AST) -> dict[str, list[ast.AST]]:
     return out
 
 
+def _is_map_parse_call(node: ast.Call, aliases: dict[str, str]) -> bool:
+    if _callee_name(node, aliases) != "map" or len(node.args) < 2:
+        return False
+    fn = node.args[0]
+    fn_name = aliases.get(fn.id, fn.id) if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+    return fn_name in _PARSE_CALLS
+
+
 def _parse_input_string_ids(tree: ast.AST, bindings: dict[str, list[ast.AST]], aliases: dict[str, str]) -> set[int]:
     """ids of string constants that flow into a parsing call (``Decimal``, ``float``, ``StringIO``, ``read_csv``...):
     inside its arguments, the iterable of a loop or comprehension that parses, or a value bound to a name used there.
     A string pasted into the code but never parsed (``x = "<document>"``) does not count."""
 
     def contains_parse_call(node: ast.AST) -> bool:
-        return any(isinstance(n, ast.Call) and _callee_name(n, aliases) in _PARSE_CALLS for n in ast.walk(node))
+        return any(
+            isinstance(n, ast.Call) and (_callee_name(n, aliases) in _PARSE_CALLS or _is_map_parse_call(n, aliases))
+            for n in ast.walk(node)
+        )
 
     roots: list[ast.AST] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and _callee_name(node, aliases) in _PARSE_CALLS:
             roots.extend([*node.args, *(kw.value for kw in node.keywords)])
+        elif isinstance(node, ast.Call) and _is_map_parse_call(node, aliases):
+            roots.extend(node.args[1:])
         elif isinstance(node, (ast.For, ast.AsyncFor)) and any(contains_parse_call(b) for b in node.body):
             roots.append(node.iter)
         elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
@@ -264,7 +292,7 @@ def _has_grounded_computation(tree: ast.AST, bindings: dict[str, list[ast.AST]],
                 return True
             if isinstance(n, ast.Attribute) and n.attr in data_names:
                 return True
-            if isinstance(n, ast.Call) and _callee_name(n, aliases) in _PARSE_CALLS:
+            if isinstance(n, ast.Call) and (_callee_name(n, aliases) in _PARSE_CALLS or _is_map_parse_call(n, aliases)):
                 return True
             if isinstance(n, (ast.Constant, ast.UnaryOp)) and (val := _eval_unary_constant(n)) is not None and is_doc_number(val):
                 return True
@@ -396,7 +424,14 @@ def _finding_matches(pred: dict[str, object], gt: dict[str, object]) -> bool:
         if len(pair) == 2 and _is_finite_number(pair[0]) and _is_finite_number(pair[1])
     ]
 
-    exponents = _PCT_SCALE_EXPONENTS if gt_type == "PERCENTAGE_OR_RATIO" else _SCALE_EXPONENTS
+    if gt_type == "STAT_CONSISTENCY":
+        if not (0.0 <= p_rep <= 1.0 and 0.0 <= p_comp <= 1.0):
+            return False
+        exponents: tuple[int, ...] = (0,)
+    elif gt_type == "PERCENTAGE_OR_RATIO":
+        exponents = _PCT_SCALE_EXPONENTS
+    else:
+        exponents = _SCALE_EXPONENTS
     for exp in exponents:
         mult = 10.0**exp
         sr, sc = p_rep * mult, p_comp * mult
@@ -564,7 +599,7 @@ def score_audit_response(
 
     tp, type_match = _match_findings(pred_findings, gt_findings)
     precision = tp / len(pred_findings)
-    recall = tp / len(gt_findings)
+    recall = (tp / len(gt_findings)) if gt_findings else 0.0
     f1 = (2.0 * precision * recall / (precision + recall)) if tp > 0 else 0.0
     extra_spurious = len(pred_findings) - tp
 

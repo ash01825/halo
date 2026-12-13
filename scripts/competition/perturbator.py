@@ -21,6 +21,7 @@ from scripts.competition.numeric_parsing import (
     parse_financial_number,
 )
 from scripts.competition.pmc_organic_miner import (
+    CONTINUOUS_CUE_RE,
     STAT_PATTERNS,
     check_p_contradiction,
     compute_stat_p_interval,
@@ -127,7 +128,7 @@ def _sec_pct_candidates(rows: list[list[str]]) -> list[tuple[int, Decimal, Decim
         if not label or PER_SHARE_ROW_RE.search(label):
             continue
         p1, p2 = parse_financial_number(row[1]), parse_financial_number(row[2])
-        if p1 is not None and p2 is not None and p2[0] > 10 and p1[0] > 0 and p1[0] != p2[0]:
+        if p1 is not None and p2 is not None and p2[0] >= 20 and p1[0] > 0 and p1[0] != p2[0]:
             cands.append((r_idx, p1[0], p2[0], row[1].strip(), row[2].strip()))
     return cands
 
@@ -161,9 +162,13 @@ def _perturb_sec_arithmetic_sum(rec: dict[str, object], rng: random.Random) -> t
         mut = copy.deepcopy(rec)
         r_idx, col_idx = blk["total_row"], blk["col_idx"]
         orig_cell = mut["rows"][r_idx][col_idx]
+        quant = Decimal(10) ** (-blk["total_dp"]) if blk["total_dp"] > 0 else Decimal("1")
         new_val = _transpose_or_offset_decimal(blk["total_val"], blk["total_dp"], rng)
-        if abs(new_val - blk["computed_sum"]) <= blk["slack"] + (Decimal(10) ** (-blk["total_dp"])):
-            new_val = blk["computed_sum"] + max(blk["slack"] * 3, Decimal("10"))
+        min_gap = max(blk["slack"] + quant, Decimal("0.025") * abs(blk["computed_sum"]))
+        if abs(new_val - blk["computed_sum"]) <= min_gap:
+            shift = min_gap + max(5 * quant, Decimal("10"))
+            new_val = blk["computed_sum"] + (shift if new_val >= blk["computed_sum"] else -shift)
+        new_val = new_val.quantize(quant, rounding=ROUND_HALF_UP)
         new_cell = format_like_original(orig_cell, new_val)
         mut["rows"][r_idx][col_idx] = new_cell
         # A subtotal consumed by a later total would break that total too and leave the ground truth incomplete.
@@ -192,10 +197,12 @@ def _perturb_sec_sign_flip(rec: dict[str, object], rng: random.Random) -> tuple[
 
     sign_candidates: list[tuple[int, int, int, Decimal, Decimal, Decimal, Decimal]] = []
     for blk in audit_sec_statement_totals(rows)["verified_blocks"]:
+        ulp = Decimal(10) ** (-blk["total_dp"]) if blk["total_dp"] > 0 else Decimal("1")
+        min_diff = max(blk["slack"] + ulp, Decimal("0.025") * abs(blk["total_val"]))
         for item_r, item_val, _, item_raw in blk["addends"]:
             if item_val < 0 and "(" in item_raw and abs(item_val) >= 5:
                 new_sum = blk["computed_sum"] - (2 * item_val)
-                if abs(new_sum - blk["total_val"]) > blk["slack"]:
+                if abs(new_sum - blk["total_val"]) > min_diff:
                     sign_candidates.append(
                         (item_r, blk["col_idx"], blk["total_row"], item_val, blk["total_val"], new_sum, blk["slack"])
                     )
@@ -258,8 +265,17 @@ def _perturb_sec_percentage(rec: dict[str, object], rng: random.Random) -> tuple
         return None
     headers = rec["headers"]
     r_idx, v1, v2, raw1, raw2 = rng.choice(cands)
+    dp1 = (parse_financial_number(raw1) or (v1, 0))[1]
+    dp2 = (parse_financial_number(raw2) or (v2, 0))[1]
+    half1 = Decimal("0.5") * (Decimal(10) ** (-dp1))
+    half2 = Decimal("0.5") * (Decimal(10) ** (-dp2))
     true_pct = float(((v1 - v2) / abs(v2)) * Decimal("100"))
-    bad_pct = round(true_pct + rng.choice([-14.5, -9.8, 11.4, 17.6]), 1)
+    pct_lo = float((((v1 - half1) - (v2 + half2)) / (v2 + half2)) * Decimal("100"))
+    pct_hi = float((((v1 + half1) - (v2 - half2)) / (v2 - half2)) * Decimal("100"))
+    half_ulp_span = max(abs(true_pct - pct_lo), abs(pct_hi - true_pct))
+    min_shift = max(half_ulp_span + 3.0, 0.03 * abs(true_pct), 8.0)
+    shift = round(min_shift * rng.choice([1.2, 1.5, 1.8]), 1)
+    bad_pct = round(true_pct + rng.choice([-1, 1]) * shift, 1)
     h1 = join_col_header(headers, 1) or "Col 2"
     h2 = join_col_header(headers, 2) or "Col 3"
     narrative = _sec_mdna_note(rows[r_idx][0].strip(), raw2, h2, raw1, h1, bad_pct)
@@ -358,9 +374,11 @@ def _perturb_pmc_arithmetic_sum(rec: dict[str, object], rng: random.Random) -> t
     for t_idx, r_idx, c_idx, true_val, comp_sum in cands:
         mut = copy.deepcopy(rec)
         tbl = mut["tables"][t_idx]
-        delta = rng.choice([-7, -4, 4, 7, 11])
+        min_delta = max(4, round(0.03 * true_val))
+        step = rng.choice([min_delta, min_delta + 3, min_delta + 7])
+        delta = rng.choice([-step, step])
         if true_val + delta <= 0:
-            delta = abs(delta)
+            delta = step
         bad_val = Decimal(true_val + delta)
         bad_cell = format_like_original(tbl["rows"][r_idx][c_idx], bad_val)
         tbl["rows"][r_idx][c_idx] = bad_cell
@@ -389,6 +407,8 @@ def _perturb_pmc_percentage(rec: dict[str, object], rng: random.Random) -> tuple
             continue
         for c_idx in range(1, len(rows[0])):
             col_hdr = join_col_header(headers, c_idx) or f"Col {c_idx + 1}"
+            if CONTINUOUS_CUE_RE.search(col_hdr):
+                continue
             n_matches = COL_N_RE.findall(get_innermost_header_cell(headers, c_idx))
             if not n_matches:
                 continue
@@ -396,6 +416,8 @@ def _perturb_pmc_percentage(rec: dict[str, object], rng: random.Random) -> tuple
             if denom < 15:
                 continue
             for r_idx, row in enumerate(rows):
+                if CONTINUOUS_CUE_RE.search(row[0]):
+                    continue
                 cell = row[c_idx].strip() if c_idx < len(row) else ""
                 m_cell = N_PCT_CELL_RE.match(cell)
                 if m_cell is None or ("%" not in cell and "%" not in col_hdr and "%" not in row[0]):
@@ -587,12 +609,26 @@ def _read_jsonl(path: Path | None) -> list[dict[str, object]]:
 
 def _split_identity_keys(records: list[dict[str, object]]) -> dict[str, set[str]]:
     """Entity keys that must never be shared between train and test: SEC CIK and company, PMC journal and PMID."""
-    keys: dict[str, set[str]] = {"cik": set(), "company_name": set(), "journal_key": set(), "journal_title": set(), "pmid": set()}
+    keys: dict[str, set[str]] = {
+        "cik": set(),
+        "company_name": set(),
+        "journal_key": set(),
+        "journal_issn": set(),
+        "journal_title": set(),
+        "pmcid": set(),
+        "pmid": set(),
+    }
     for rec in records:
-        for field in keys:
-            val = str(rec.get(field) or "").strip().lower()
-            if val:
-                keys[field].add(val)
+        sources = [rec]
+        for nested_key in ("record", "metadata"):
+            nested = rec.get(nested_key)
+            if isinstance(nested, dict):
+                sources.append(nested)
+        for src in sources:
+            for field in keys:
+                val = str(src.get(field) or "").strip().lower()
+                if val:
+                    keys[field].add(val)
     return keys
 
 
@@ -613,6 +649,10 @@ def _organic_origin(org: dict[str, object]) -> str:
 
 def _has_rounding_note(rec: dict[str, object]) -> bool:
     return any("rounding" in str(fn).lower() for fn in rec.get("footnotes", []))
+
+
+def _sec_has_totals(rec: dict[str, object]) -> bool:
+    return bool(audit_sec_statement_totals(rec.get("rows", []))["verified_blocks"])
 
 
 def build_audit_dataset(
@@ -657,6 +697,7 @@ def build_audit_dataset(
         + trap_docs[: len(trap_docs) // 2]
         + std_docs[: round(len(std_docs) * clean_ratio)]
     )
+    rng.shuffle(reserved_clean)
     perturb_pool = (
         ulp_eligible_sec[n_ulp_clean:]
         + trap_docs[len(trap_docs) // 2 :]
@@ -675,19 +716,22 @@ def build_audit_dataset(
     # Each entry keeps (item, record, narrative) so SEC items can be re-rendered with the balancing footnote.
     error_entries: list[tuple[dict[str, object], dict[str, object], str]] = []
     for org in org_rows:
+        org_findings = list((org.get("ground_truth") or {}).get("findings") or [])
+        if not org_findings:
+            raise ValueError(f"Organic record {org.get('doc_id')!r} has ERROR_FOUND verdict with empty findings.")
         item = _build_audit_item(
             doc_id=f"{org['doc_id']}__organic",
             rec=org["record"],
             wrapper=_next_wrapper(),
             origin=_organic_origin(org),
             verdict="ERROR_FOUND",
-            findings=org["ground_truth"]["findings"],
+            findings=org_findings,
         )
         if item is not None:
             error_entries.append((item, org["record"], ""))
 
-    # Table mutations come first for SEC: few statements have the verified blocks they need, and narrative-only
-    # errors on the rest would otherwise make "has no narrative" a CLEAN tell.
+    # Alternate table-first and narrative-first for SEC so statements WITH Total rows also get narrative errors,
+    # eliminating conditional (has_total, has_narrative) label leakage.
     sec_table_mutators = (_perturb_sec_arithmetic_sum, _perturb_sec_sign_flip)
     sec_narrative_mutators = (_perturb_sec_unit_scale, _perturb_sec_percentage, _perturb_sec_cross_table)
     pmc_mutators = (_perturb_pmc_arithmetic_sum, _perturb_pmc_percentage, _perturb_pmc_stat_consistency)
@@ -697,12 +741,14 @@ def build_audit_dataset(
         _perturb_sec_cross_table: "segment_xref",
     }
 
-    sec_error_kinds: list[str | None] = []
+    sec_error_kinds_by_tot: dict[bool, list[str | None]] = {True: [], False: []}
     unperturbed_survivors: list[dict[str, object]] = []
     for idx, rec in enumerate(perturb_pool):
         if rec["source"] == "sec_edgar":
             k, j = idx % 2, idx % 3
-            rotated = sec_table_mutators[k:] + sec_table_mutators[:k] + sec_narrative_mutators[j:] + sec_narrative_mutators[:j]
+            tables_rot = sec_table_mutators[k:] + sec_table_mutators[:k]
+            narr_rot = sec_narrative_mutators[j:] + sec_narrative_mutators[:j]
+            rotated = (tables_rot + narr_rot) if (idx % 2 == 0) else (narr_rot + tables_rot)
         else:
             k = idx % len(pmc_mutators)
             rotated = pmc_mutators[k:] + pmc_mutators[:k]
@@ -730,12 +776,13 @@ def build_audit_dataset(
             continue
         error_entries.append((item, mut_rec, narrative_addon))
         if rec["source"] == "sec_edgar":
-            sec_error_kinds.append(narrative_kind_of.get(used) if narrative_addon else None)
+            sec_error_kinds_by_tot[_sec_has_totals(rec)].append(narrative_kind_of.get(used) if narrative_addon else None)
 
-    # CLEAN SEC items draw narrative kinds from the error items' own mix, so a narrative section predicts no label.
-    rng.shuffle(sec_error_kinds)
-    clean_kind_cycle = sec_error_kinds or [None]
-    clean_sec_seen = 0
+    # CLEAN SEC items draw narrative kinds stratified by has_totals so neither narrative nor (has_totals, narrative) leaks.
+    for has_tot in (True, False):
+        rng.shuffle(sec_error_kinds_by_tot[has_tot])
+    clean_cycle_by_tot = {has_tot: (sec_error_kinds_by_tot[has_tot] or [None]) for has_tot in (True, False)}
+    clean_seen_by_tot = {True: 0, False: 0}
 
     max_clean_allowed = max(1, round(len(error_entries) * clean_ratio / max(0.05, 1.0 - clean_ratio)))
     clean_pool = reserved_clean + unperturbed_survivors
@@ -752,8 +799,10 @@ def build_audit_dataset(
                 origin = "clean_ulp_trap"
         narrative = ""
         if item_rec["source"] == "sec_edgar":
-            kind = clean_kind_cycle[clean_sec_seen % len(clean_kind_cycle)]
-            clean_sec_seen += 1
+            has_tot = _sec_has_totals(item_rec)
+            cycle = clean_cycle_by_tot[has_tot]
+            kind = cycle[clean_seen_by_tot[has_tot] % len(cycle)]
+            clean_seen_by_tot[has_tot] += 1
             if kind is not None:
                 fallbacks = [kind] + [k for k in ("summary_note", "mdna", "segment_xref") if k != kind]
                 narrative = next((n for k in fallbacks if (n := _true_sec_narrative(item_rec, k, rng))), "")
@@ -769,63 +818,72 @@ def build_audit_dataset(
         if item is not None:
             clean_entries.append((item, item_rec, narrative))
 
-    # Kinds a statement cannot support leave CLEAN items short of the error items' narrative rate; top them up (or
-    # trim) to the same count, so narrative presence carries no label.
-    sec_error_narrative_rate = (sum(k is not None for k in sec_error_kinds) / len(sec_error_kinds)) if sec_error_kinds else 0.0
-    clean_sec_idx = [i for i, (_, rec, _) in enumerate(clean_entries) if rec["source"] == "sec_edgar"]
-    n_target = round(sec_error_narrative_rate * len(clean_sec_idx))
-    with_narr = [i for i in clean_sec_idx if clean_entries[i][2]]
-    without = [i for i in clean_sec_idx if not clean_entries[i][2]]
-    rng.shuffle(with_narr)
-    rng.shuffle(without)
-    if len(with_narr) > n_target:
-        changes = [(i, "") for i in with_narr[: len(with_narr) - n_target]]
-    else:
-        changes = []
-        for i in without:
-            if len(with_narr) + len(changes) >= n_target:
-                break
-            kinds = ["summary_note", "mdna", "segment_xref"]
-            rng.shuffle(kinds)
-            narrative = next((n for k in kinds if (n := _true_sec_narrative(clean_entries[i][1], k, rng))), "")
-            if narrative:
-                changes.append((i, narrative))
-    for i, narrative in changes:
-        item, rec, _ = clean_entries[i]
-        rebuilt = _build_audit_item(
-            doc_id=item["id"], rec=rec, wrapper=item["wrapper"], origin=item["origin"], verdict="CLEAN", findings=[],
-            narrative_addon=narrative,
-        )
-        if rebuilt is not None:
-            clean_entries[i] = (rebuilt, rec, narrative)
+    # Balance SEC narrative presence separately within has_totals=True and has_totals=False strata.
+    for has_tot in (True, False):
+        stratum_kinds = sec_error_kinds_by_tot[has_tot]
+        err_narr_rate = (sum(k is not None for k in stratum_kinds) / len(stratum_kinds)) if stratum_kinds else 0.0
+        clean_sec_idx = [
+            i for i, (_, rec, _) in enumerate(clean_entries)
+            if rec["source"] == "sec_edgar" and _sec_has_totals(rec) == has_tot
+        ]
+        n_target = round(err_narr_rate * len(clean_sec_idx))
+        with_narr = [i for i in clean_sec_idx if clean_entries[i][2]]
+        without = [i for i in clean_sec_idx if not clean_entries[i][2]]
+        rng.shuffle(with_narr)
+        rng.shuffle(without)
+        if len(with_narr) > n_target:
+            changes = [(i, "") for i in with_narr[: len(with_narr) - n_target]]
+        else:
+            changes = []
+            for i in without:
+                if len(with_narr) + len(changes) >= n_target:
+                    break
+                kinds = ["summary_note", "mdna", "segment_xref"]
+                rng.shuffle(kinds)
+                narrative = next((n for k in kinds if (n := _true_sec_narrative(clean_entries[i][1], k, rng))), "")
+                if narrative:
+                    changes.append((i, narrative))
+        for i, narrative in changes:
+            item, rec, _ = clean_entries[i]
+            rebuilt = _build_audit_item(
+                doc_id=item["id"], rec=rec, wrapper=item["wrapper"], origin=item["origin"], verdict="CLEAN", findings=[],
+                narrative_addon=narrative,
+            )
+            if rebuilt is not None:
+                clean_entries[i] = (rebuilt, rec, narrative)
 
-    # Give SEC error items the rounding footnote at the CLEAN SEC rate (ARITHMETIC_SUM items first), so the note
-    # itself predicts no label: a > 2 ULP error stays an error under any rounding.
-    clean_sec = [rec for _, rec, _ in clean_entries if rec["source"] == "sec_edgar"]
-    sec_error_idx = [i for i, (_, rec, _) in enumerate(error_entries) if rec["source"] == "sec_edgar"]
-    clean_note_rate = (sum(_has_rounding_note(r) for r in clean_sec) / len(clean_sec)) if clean_sec else 0.0
-    n_note_target = round(clean_note_rate * len(sec_error_idx))
-    n_note_have = sum(_has_rounding_note(error_entries[i][1]) for i in sec_error_idx)
-    candidates = [i for i in sec_error_idx if not _has_rounding_note(error_entries[i][1])]
-    rng.shuffle(candidates)
-    candidates.sort(
-        key=lambda i: not any(f["error_type"] == "ARITHMETIC_SUM" for f in error_entries[i][0]["ground_truth"]["findings"])
-    )
-    for i in candidates[: max(0, n_note_target - n_note_have)]:
-        item, rec, narrative = error_entries[i]
-        noted = copy.deepcopy(rec)
-        noted["footnotes"] = list(noted.get("footnotes", [])) + [ROUNDING_NOTE]
-        rebuilt = _build_audit_item(
-            doc_id=item["id"],
-            rec=noted,
-            wrapper=item["wrapper"],
-            origin=item["origin"],
-            verdict="ERROR_FOUND",
-            findings=item["ground_truth"]["findings"],
-            narrative_addon=narrative,
+    # Balance ROUNDING_NOTE per has_totals stratum so neither ROUNDING_NOTE nor (has_totals, ROUNDING_NOTE) leaks.
+    for has_tot in (True, False):
+        clean_sec = [
+            rec for _, rec, _ in clean_entries if rec["source"] == "sec_edgar" and _sec_has_totals(rec) == has_tot
+        ]
+        sec_error_idx = [
+            i for i, (_, rec, _) in enumerate(error_entries)
+            if rec["source"] == "sec_edgar" and _sec_has_totals(rec) == has_tot
+        ]
+        clean_note_rate = (sum(_has_rounding_note(r) for r in clean_sec) / len(clean_sec)) if clean_sec else 0.0
+        n_note_target = round(clean_note_rate * len(sec_error_idx))
+        n_note_have = sum(_has_rounding_note(error_entries[i][1]) for i in sec_error_idx)
+        candidates = [i for i in sec_error_idx if not _has_rounding_note(error_entries[i][1])]
+        rng.shuffle(candidates)
+        candidates.sort(
+            key=lambda i: not any(f["error_type"] == "ARITHMETIC_SUM" for f in error_entries[i][0]["ground_truth"]["findings"])
         )
-        if rebuilt is not None:
-            error_entries[i] = (rebuilt, noted, narrative)
+        for i in candidates[: max(0, n_note_target - n_note_have)]:
+            item, rec, narrative = error_entries[i]
+            noted = copy.deepcopy(rec)
+            noted["footnotes"] = list(noted.get("footnotes", [])) + [ROUNDING_NOTE]
+            rebuilt = _build_audit_item(
+                doc_id=item["id"],
+                rec=noted,
+                wrapper=item["wrapper"],
+                origin=item["origin"],
+                verdict="ERROR_FOUND",
+                findings=item["ground_truth"]["findings"],
+                narrative_addon=narrative,
+            )
+            if rebuilt is not None:
+                error_entries[i] = (rebuilt, noted, narrative)
 
     items = [item for item, _, _ in error_entries] + [item for item, _, _ in clean_entries]
     rng.shuffle(items)

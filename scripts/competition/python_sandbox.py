@@ -282,6 +282,8 @@ COMPILE_DENIED_ATTRS = frozenset({{
 BLOCKED_GETATTR_AUDITS = frozenset({{"tb_frame", "gi_frame", "cr_frame", "ag_frame"}})
 
 def _build_guards(real_import):
+    in_compile = False
+
     def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
         if globals is None or globals.get("__name__") == "__audit_main__":
             top = name.split(".", 1)[0]
@@ -306,11 +308,17 @@ def _build_guards(real_import):
             if not _is_allowed_path(path):
                 raise PermissionError(f"Host directory scan blocked: {{path}}")
         elif event == "compile" and args and isinstance(args[0], (str, bytes)):
+            nonlocal in_compile
+            if in_compile:
+                return
             # Library code evaluating a user-supplied string (annotations, expressions) bypasses the AST rewrite.
+            in_compile = True
             try:
                 names = {{n.attr for n in ast.walk(ast.parse(args[0])) if isinstance(n, ast.Attribute)}}
             except (SyntaxError, ValueError, MemoryError, RecursionError):
                 names = set()
+            finally:
+                in_compile = False
             if names & COMPILE_DENIED_ATTRS:
                 raise PermissionError(f"Blocked sandbox action: compile of {{sorted(names & COMPILE_DENIED_ATTRS)}}")
         elif event == "object.__getattr__" and len(args) > 1 and args[1] in BLOCKED_GETATTR_AUDITS:
@@ -344,6 +352,8 @@ for _node in ast.walk(tree):
     for _name in _names:
         try:
             importlib.import_module(_name)
+            if _name == "scipy" or _name.startswith("scipy."):
+                importlib.import_module("scipy.stats")
         except Exception:
             pass
 safe_builtins["__import__"], _hook = _build_guards(builtins.__import__)
@@ -392,7 +402,7 @@ def run_python_sandbox(
             "NUMEXPR_NUM_THREADS": "1",
         }
         try:
-            sandbox_py = os.environ.get("HALO_SANDBOX_PYTHON") or sys.executable
+            sandbox_py = os.environ.get("AUDIT_SANDBOX_PYTHON") or sys.executable
             proc = subprocess.run(
                 [sandbox_py, "-I", "-c", driver],
                 input=code.encode("utf-8"),

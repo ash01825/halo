@@ -178,7 +178,12 @@ def _audit_candidate(s3_client, cand: dict[str, object]) -> dict[str, object]:
         audited_findings.append({**f, "verification_status": status, "verification_reason": reason})
 
     statuses = {f["verification_status"] for f in audited_findings}
-    overall = "CONFIRMED" if "CONFIRMED" in statuses else ("BORDERLINE" if "BORDERLINE" in statuses else "REJECTED")
+    if "BORDERLINE" in statuses:
+        overall = "BORDERLINE"
+    elif "CONFIRMED" in statuses:
+        overall = "CONFIRMED"
+    else:
+        overall = "REJECTED"
     return {**cand, "verification_status": overall, "audited_findings": audited_findings}
 
 
@@ -208,24 +213,29 @@ def audit_organic_candidates(
     with out_verified_jsonl.open("w", encoding="utf-8") as fout:
         for cand in audited:
             counts[cand["verification_status"]] += 1
+            if cand["verification_status"] != "CONFIRMED":
+                continue
             confirmed_raw = [f for f in cand["audited_findings"] if f["verification_status"] == "CONFIRMED"]
             if not confirmed_raw:
                 continue
-            gt_findings = [
-                {
+            gt_findings = []
+            for f in confirmed_raw:
+                gt_item: dict[str, object] = {
                     "error_type": f["error_type"],
                     "claim_text": f["claim_text"],
                     "reported_value": f["reported_value"],
                     "computed_value": f["computed_value"],
                     "tolerance": f["tolerance"],
                 }
-                for f in confirmed_raw
-            ]
+                if f.get("alt_computed_values"):
+                    gt_item["alt_computed_values"] = f["alt_computed_values"]
+                gt_findings.append(gt_item)
             verified_rec = {
                 **{k: v for k, v in cand.items() if k != "audited_findings"},
                 "origin": "organic_verified_auto",
                 "verified_auto": True,
                 "verified_manual": False,
+                "rules_triggered": sorted({str(f["rule"]) for f in confirmed_raw}),
                 "raw_findings": confirmed_raw,
                 "ground_truth": {"verdict": "ERROR_FOUND", "findings": gt_findings},
             }

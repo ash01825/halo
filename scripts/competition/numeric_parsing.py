@@ -66,7 +66,7 @@ def _normalize_numeric_token(raw: str) -> tuple[str, bool] | None:
     if not text:
         return None
     if text.startswith("-"):
-        is_negative = not is_negative
+        is_negative = True
         text = text[1:].strip()
     elif text.startswith("+"):
         text = text[1:].strip()
@@ -94,11 +94,20 @@ def parse_financial_number(raw: str) -> tuple[Decimal, int] | None:
     return val, dp
 
 
+_THOUSANDS_GROUPED_RE = re.compile(r"(?:^|[^,\d])\d{1,3}(?:,\d{3}){2,}(?:\.\d+)?(?:$|[^,\d])")
+
+
 def _split_csv_lines_for_numbers(text: str) -> str:
     """Split unquoted CSV rows into space-separated cells so 3-digit columns don't merge."""
     out_lines: list[str] = []
     for line in text.splitlines():
-        if line.count(",") >= 2 and ", " not in line and not re.search(r"[\$€£¥]\s*\d", line):
+        if (
+            line.count(",") >= 2
+            and ", " not in line
+            and "|" not in line
+            and not _THOUSANDS_GROUPED_RE.search(line)
+            and not re.search(r"[\$€£¥]\s*\d", line)
+        ):
             try:
                 fields = next(csv.reader([line]))
                 out_lines.append("  ".join(fields))
@@ -159,7 +168,14 @@ def check_column_sum_ulp(
 def audit_sec_statement_totals(rows: list[list[str]]) -> dict[str, object]:
     """Reconcile SEC statement Total rows against leaf addend blocks and unconsumed subtotals."""
     if not rows:
-        return {"passed": True, "num_checks": 0, "has_ulp_rounding_trap": False, "checks": [], "verified_blocks": []}
+        return {
+            "passed": True,
+            "num_checks": 0,
+            "has_ulp_rounding_trap": False,
+            "checks": [],
+            "failed_checks": [],
+            "verified_blocks": [],
+        }
 
     max_cols = len(rows[0])
     checks: list[dict[str, object]] = []
@@ -203,7 +219,7 @@ def audit_sec_statement_totals(rows: list[list[str]]) -> dict[str, object]:
                         (
                             consumed_n,
                             cands,
-                            check_column_sum_ulp([(v, dp) for _, v, dp, _ in cands], parsed, extra_ulp_slack=1),
+                            check_column_sum_ulp([(v, dp) for _, v, dp, _ in cands], parsed, extra_ulp_slack=0),
                         )
                         for consumed_n, cands in candidates
                     ]

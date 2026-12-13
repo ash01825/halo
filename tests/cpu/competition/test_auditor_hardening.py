@@ -16,20 +16,29 @@ from pathlib import Path
 import pytest
 
 from scripts.competition import python_sandbox as sandbox
+from lxml import etree
+
 from scripts.competition.eval_auditor import run_eval
-from scripts.competition.numeric_parsing import audit_sec_statement_totals
+from scripts.competition.eval_retention import _extract_gsm8k_number, _strip_think, check_ifeval_constraint
+from scripts.competition.numeric_parsing import audit_sec_statement_totals, extract_nontrivial_numbers, parse_financial_number
 from scripts.competition.perturbator import (
     ROUNDING_NOTE,
+    _sec_has_totals,
     build_audit_dataset,
     require_disjoint_splits,
 )
+from scripts.competition.perturbator import _perturb_pmc_arithmetic_sum as perturb_pmc_sum
+from scripts.competition.perturbator import _perturb_pmc_percentage as perturb_pmc_pct
 from scripts.competition.perturbator import _perturb_pmc_stat_consistency as perturb_stat
 from scripts.competition.perturbator import _perturb_sec_arithmetic_sum as perturb_sum
+from scripts.competition.perturbator import _perturb_sec_percentage as perturb_sec_pct
 from scripts.competition.perturbator import _perturb_sec_sign_flip as perturb_sign
-from scripts.competition.pmc_organic_miner import STAT_PATTERNS, check_p_contradiction, compute_stat_p_interval
-from scripts.competition.protocol import TURN2_INSTRUCTION, build_parity_rows
+from scripts.competition.pmc_oa import _extract_clean_element_text
+from scripts.competition.pmc_organic_miner import STAT_PATTERNS, check_p_contradiction, compute_stat_p_interval, mine_pmc_record
+from scripts.competition.protocol import TURN2_INSTRUCTION, build_parity_rows, build_sft_row
 from scripts.competition.python_sandbox import run_python_sandbox
-from scripts.competition.verifier import check_ast_grounding, score_audit_response
+from scripts.competition.sec_edgar import _detect_unit_scale, _parse_statement_html
+from scripts.competition.verifier import check_ast_grounding, parse_verdict_json, score_audit_response
 
 _BALANCE_SHEET = [
     ["Current assets", "", ""],
@@ -93,6 +102,15 @@ def test_sec_narrative_and_rounding_note_carry_no_label(tmp_path):
     items = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
     noted_errors = [x for x in items if x["ground_truth"]["verdict"] == "ERROR_FOUND" and ROUNDING_NOTE in x["document_text"]]
     assert any(x["ground_truth"]["findings"][0]["error_type"] == "ARITHMETIC_SUM" for x in noted_errors)
+    # Conditional balance: narrative rate must also match within has_totals=True and has_totals=False strata.
+    raw_by_id = {r["doc_id"]: r for r in (_sec_record(i, random.Random(0)) for i in range(160))}
+    for has_tot in (True, False):
+        sub = [x for x in items if _sec_has_totals(raw_by_id[x["id"].split("__")[0]]) == has_tot]
+        c_sub = [x for x in sub if x["ground_truth"]["verdict"] == "CLEAN"]
+        e_sub = [x for x in sub if x["ground_truth"]["verdict"] == "ERROR_FOUND"]
+        c_rate = sum(any(m in x["document_text"] for m in ("In the accompanying summary note", "Management Discussion:", "Segment Summary Cross-Reference:")) for x in c_sub) / max(1, len(c_sub))
+        e_rate = sum(any(m in x["document_text"] for m in ("In the accompanying summary note", "Management Discussion:", "Segment Summary Cross-Reference:")) for x in e_sub) / max(1, len(e_sub))
+        assert abs(c_rate - e_rate) <= 0.15
 
 
 def test_a_perturbed_total_is_the_only_broken_total():
@@ -150,12 +168,17 @@ def test_build_refuses_shared_entities_and_mixed_splits(tmp_path):
 def test_only_manually_verified_organic_rows_are_labeled_so(tmp_path, verified_manual, origin, expected):
     rng = random.Random(2)
     record = {**_sec_record(5, rng), "doc_id": "org_1"}
+    finding = {"error_type": "ARITHMETIC_SUM", "claim_text": "Total", "reported_value": 100.0, "computed_value": 90.0, "tolerance": 0.0}
     org = {"doc_id": "org_1", "origin": origin, "verified_manual": verified_manual, "record": record,
-           "ground_truth": {"verdict": "ERROR_FOUND", "findings": []}}
+           "ground_truth": {"verdict": "ERROR_FOUND", "findings": [finding]}}
     path = tmp_path / "org.jsonl"
     path.write_text(json.dumps(org) + "\n")
     summary = build_audit_dataset(None, None, path, tmp_path / "out.jsonl")
     assert summary["by_origin"] == {expected: 1}
+    bad_path = tmp_path / "bad_org.jsonl"
+    bad_path.write_text(json.dumps({**org, "ground_truth": {"verdict": "ERROR_FOUND", "findings": []}}) + "\n")
+    with pytest.raises(ValueError, match="empty findings"):
+        build_audit_dataset(None, None, bad_path, tmp_path / "out2.jsonl")
 
 
 class _SystemCall:
@@ -524,6 +547,88 @@ def test_the_evaluator_handles_turn2_calls_bad_args_and_scores_fp_apart_from_inv
     assert overall["clean_fp_rate"] == 0.5 and overall["clean_fp_rate_format_valid"] == 1.0
     assert overall["invalid_rate"] == 0.2 and payload["summary"]["format_errors"] == {"no_fenced_json": 1}
     assert Decimal(str(overall["error_macro_f1"])) == 1
+
+
+def test_day1_hardening_regressions(tmp_path):
+    # 1. Numeric parsing & AST grounding: comma-grouped millions, pipe tables, (-15.2), impossible sum, map/odds_ratio.
+    assert parse_financial_number("(-15.2)")[0] == Decimal("-15.2")
+    assert Decimal("1234567") in extract_nontrivial_numbers("1,234,567", csv_aware=True)
+    assert extract_nontrivial_numbers("Cash,105,200", csv_aware=True) == [Decimal("105"), Decimal("200")]
+    assert Decimal("10582") in extract_nontrivial_numbers("| Cash | 10,582 | 9,410 |", csv_aware=True)
+    assert not audit_sec_statement_totals([["A", "10"], ["B", "20"], ["Total", "32"]])["passed"]
+    assert check_ast_grounding(
+        'from decimal import Decimal\nvals = ["10582", "12115", "65354"]\nprint(sum(map(Decimal, vals)))',
+        _DOC,
+        _RAN,
+    )["grounded"]
+    assert check_ast_grounding(
+        'from scipy.stats.contingency import odds_ratio\nprint(odds_ratio([[10582, 12115], [65354, 4869]]).statistic)',
+        _DOC,
+        _RAN,
+    )["grounded"]
+
+    # 2. SEC lxml parser & unit scale header priority.
+    assert _detect_unit_scale(["Consolidated Balance Sheets (in thousands)", "Note 1: $ in millions"]) == "in thousands"
+    assert _detect_unit_scale(["USD ($) shares in Thousands"]) == "unspecified"
+    sec_html = (
+        '<table class="report"><tr><th>Item</th><th>2024</th><th>2023</th></tr>'
+        '<tr><td>Current assets:</td><td></td><td></td></tr>'
+        '<tr><td>Cash<sup>1</sup></td><td>100</td><td>90</td></tr>'
+        '<tr><td>Receivables</td><td>200</td><td>180</td></tr>'
+        '<tr><td>Total</td><td>300</td><td>270</td></tr></table>'
+    )
+    parsed = _parse_statement_html(sec_html)
+    assert parsed is not None and parsed["headers"] == [["Item", "2024", "2023"]] and parsed["rows"][0][0] == "Current assets:"
+
+    # 3. PMC XML chi2 + space preservation, Rule 3 two-tailed p support, and Mean(SD) guard in perturbator.
+    el = etree.fromstring("<fn><label>a</label><p>Missing χ<sup>2</sup>(1) = 1.20, p = 0.01.</p></fn>")
+    txt = _extract_clean_element_text(el)
+    assert "a Missing" in txt and "χ2(1)" in txt
+    org_rec = {"doc_id": "p1", "results_prose": "t(48) = 1.50, p = 0.005.", "tables": []}
+    org_f = mine_pmc_record(org_rec)
+    assert len(org_f) == 1 and "alt_computed_values" in org_f[0]
+    gt_org = {"verdict": "ERROR_FOUND", "findings": [{
+        "error_type": org_f[0]["error_type"], "claim_text": org_f[0]["claim_text"],
+        "reported_value": org_f[0]["reported_value"], "computed_value": org_f[0]["computed_value"],
+        "tolerance": org_f[0]["tolerance"], "alt_computed_values": org_f[0]["alt_computed_values"],
+    }]}
+    two_tail_ans = json.dumps({"verdict": "ERROR_FOUND", "findings": [{
+        "error_type": "STAT_CONSISTENCY", "claim_text": "t(48)", "reported_value": 0.005,
+        "computed_value": org_f[0]["computed_value"], "tolerance": 0.0,
+    }]})
+    assert score_audit_response(f"```json\n{two_tail_ans}\n```", gt_org, grounded=True)["tp"] == 1
+
+    mean_sd_rec = {"doc_id": "p2", "tables": [{"headers": [["Var", "Arm (N=520), n (%)"]], "rows": [
+        ["Age, mean (SD)", "64 (12.3)"], ["Events", "52 (10.0)"], ["Other", "104 (20.0)"], ["None", "364 (70.0)"],
+    ]}]}
+    res_pct = perturb_pmc_pct(mean_sd_rec, random.Random(0))
+    assert res_pct is not None and "Age" not in res_pct[2][0]["claim_text"]
+
+    # 4. Perturbator tolerance gaps, built-JSONL leakage guard, protocol reasoning_content, verifier, retention.
+    assert perturb_pmc_sum({"doc_id": "p3", "tables": [{"headers": [["", "N"]], "rows": [
+        ["A", "1000"], ["B", "1500"], ["Total", "2500"]]}]}, random.Random(0))[2][0]["reported_value"] != 2504.0
+    assert perturb_sec_pct({"headers": [["", "2024", "2023"]], "rows": [
+        ["Rev", "50", "12"], ["Other", "20", "10"]]}, random.Random(0)) is None
+    with pytest.raises(ValueError, match="leakage"):
+        require_disjoint_splits([{"metadata": {"cik": "0000000001"}}], [{"cik": "0000000001"}])
+
+    sft = build_sft_row([{"role": "system", "content": "s"}, {"role": "user", "content": "u"}], "ans", reasoning_content="think")
+    assert sft["messages"][-1]["reasoning_content"] == "think"
+    assert parse_verdict_json("<think>```json\n{\"verdict\": \"CLEAN\", \"findings\": []}\n```</think>\n```json\n{\"verdict\": \"ERROR_FOUND\", \"findings\": [{\"error_type\": \"ARITHMETIC_SUM\", \"claim_text\": \"x\", \"reported_value\": 1, \"computed_value\": 2, \"tolerance\": 0}]}\n```")[0]["verdict"] == "ERROR_FOUND"
+    stat_gt = {"verdict": "ERROR_FOUND", "findings": [{"error_type": "STAT_CONSISTENCY", "reported_value": 0.42, "computed_value": 0.007, "tolerance": 0.01}]}
+    assert score_audit_response('```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "STAT_CONSISTENCY", "claim_text": "p", "reported_value": 420.0, "computed_value": 7.0, "tolerance": 0}]}\n```', stat_gt, grounded=True)["tp"] == 0
+    assert score_audit_response('```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "STAT_CONSISTENCY", "claim_text": "p", "reported_value": 0.42, "computed_value": -0.002, "tolerance": 0}]}\n```', stat_gt, grounded=True)["tp"] == 0
+    assert score_audit_response('```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "ARITHMETIC_SUM", "claim_text": "x", "reported_value": 1, "computed_value": 2, "tolerance": 0}]}\n```', {"verdict": "ERROR_FOUND", "findings": []}, grounded=True)["tp"] == 0
+
+    assert check_ifeval_constraint("Para one\n***\nPara two\n***\nPara three", "length_constraints:number_paragraphs", {"num_paragraphs": 3})
+    assert not check_ifeval_constraint("**one** and **two**", "detectable_format:number_highlighted_sections", {"num_highlights": 3})
+    assert check_ifeval_constraint("**one** and **two**", "detectable_format:number_highlighted_sections", {"num_highlights": 2})
+    assert not check_ifeval_constraint("Intro Section text here", "detectable_format:multiple_sections", {"section_spliter": "Section", "num_sections": 2})
+    assert _extract_gsm8k_number(_strip_think("<think>42</think>#### -$1,250")) == "-1250"
+
+    # 5. Sandbox dataclass compile hook without recursion stall.
+    sb_res = run_python_sandbox("from dataclasses import dataclass\n@dataclass\nclass R:\n    x: int\nprint(R(3).x)")
+    assert sb_res["exit_code"] == 0 and sb_res["stdout"].strip() == "3"
 
 
 if __name__ == "__main__":

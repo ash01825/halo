@@ -32,7 +32,7 @@ _SECTION_OVERRIDE_RE = re.compile(
     r"(?:\b[Nn]\s*=\s*\d+|\bsurvivors?\b|\bper\s+(?:vessel|lesion|eye|tooth|teeth|segment|sample|biopsy|procedure|cycle|visit)\b)",
     re.IGNORECASE,
 )
-_CONTINUOUS_CUE_RE = re.compile(
+CONTINUOUS_CUE_RE = re.compile(
     r"\b(?:mean|median|iqr|sd|standard\s+deviation|range|score|age|bmi|weight|"
     r"height|mg/dl|mmol|mmhg|hours?|days?|weeks?|months?|years?|rate|ratio|"
     r"odds|hazard|index|duration|volume|dosage|dose|subtotal)\b",
@@ -147,7 +147,7 @@ def _mine_rule1_total_sums(tbl: dict[str, object], tbl_idx: int) -> list[dict[st
 
     for col_idx in range(1, ncols):
         col_hdr = join_col_header(headers, col_idx)
-        if _CONTINUOUS_CUE_RE.search(col_hdr) or _MISSING_DATA_RE.search(col_hdr):
+        if CONTINUOUS_CUE_RE.search(col_hdr) or _MISSING_DATA_RE.search(col_hdr):
             continue
         allow_n_pct = bool(_PCT_CUE_RE.search(col_hdr))
         block: list[tuple[str, int, str]] = []
@@ -158,7 +158,7 @@ def _mine_rule1_total_sums(tbl: dict[str, object], tbl_idx: int) -> list[dict[st
             if all(not (row[c].strip() if c < len(row) else "") for c in range(1, ncols)):
                 block = []
                 continue
-            if _MISSING_DATA_RE.search(label) or _CONTINUOUS_CUE_RE.search(label):
+            if _MISSING_DATA_RE.search(label) or CONTINUOUS_CUE_RE.search(label):
                 block = []
                 continue
             row_allow_npct = allow_n_pct or bool(_PCT_CUE_RE.search(label)) or ("%" in cell)
@@ -190,7 +190,7 @@ def _mine_rule1_total_sums(tbl: dict[str, object], tbl_idx: int) -> list[dict[st
         col_hdrs = {c: join_col_header(headers, c) for c in range(1, ncols)}
         for total_col in (1, ncols - 1):
             total_hdr = col_hdrs[total_col]
-            if not TOTAL_LABEL_RE.match(total_hdr.split("/")[-1].strip()) or _CONTINUOUS_CUE_RE.search(total_hdr):
+            if not TOTAL_LABEL_RE.match(total_hdr.split("/")[-1].strip()) or CONTINUOUS_CUE_RE.search(total_hdr):
                 continue
             other_cols = [
                 c for c in range(1, ncols)
@@ -207,7 +207,7 @@ def _mine_rule1_total_sums(tbl: dict[str, object], tbl_idx: int) -> list[dict[st
 
             for row in rows:
                 label = row[0].strip() if row else ""
-                if _MISSING_DATA_RE.search(label) or _CONTINUOUS_CUE_RE.search(label):
+                if _MISSING_DATA_RE.search(label) or CONTINUOUS_CUE_RE.search(label):
                     continue
                 row_allow = allow_n_pct or bool(_PCT_CUE_RE.search(label))
                 tot = _parse_int_count_cell(row[total_col] if total_col < len(row) else "", row_allow)
@@ -229,7 +229,7 @@ def _mine_rule1_total_sums(tbl: dict[str, object], tbl_idx: int) -> list[dict[st
 
                 for grp in target_groups:
                     grp_hdrs = [col_hdrs[c] for c in grp]
-                    if any(_MISSING_DATA_RE.search(h) or _CONTINUOUS_CUE_RE.search(h) or TOTAL_LABEL_RE.match(h.split("/")[-1].strip()) for h in grp_hdrs):
+                    if any(_MISSING_DATA_RE.search(h) or CONTINUOUS_CUE_RE.search(h) or TOTAL_LABEL_RE.match(h.split("/")[-1].strip()) for h in grp_hdrs):
                         continue
                     computed = sum(_parse_int_count_cell(row[c], row_allow) or 0 for c in grp)
                     if computed > 0 and abs(computed - tot) >= 2:
@@ -303,7 +303,7 @@ def _mine_rule2_n_pct(tbl: dict[str, object], tbl_idx: int) -> list[dict[str, ob
     for col_idx in range(1, ncols):
         col_hdr = join_col_header(headers, col_idx)
         inner_hdr = get_innermost_header_cell(headers, col_idx)
-        if _MISSING_DATA_RE.search(col_hdr) or _CONTINUOUS_CUE_RE.search(col_hdr):
+        if _MISSING_DATA_RE.search(col_hdr) or CONTINUOUS_CUE_RE.search(col_hdr):
             continue
         n_matches = COL_N_RE.findall(inner_hdr)
         if not n_matches:
@@ -343,7 +343,7 @@ def _mine_rule2_n_pct(tbl: dict[str, object], tbl_idx: int) -> list[dict[str, ob
                 continue
             if section_override:
                 continue
-            if _MISSING_DATA_RE.search(label) or _CONTINUOUS_CUE_RE.search(label) or COL_N_RE.search(label):
+            if _MISSING_DATA_RE.search(label) or CONTINUOUS_CUE_RE.search(label) or COL_N_RE.search(label):
                 if _is_complete_case_block(block_np):
                     has_complete_case_block = True
                     break
@@ -475,24 +475,25 @@ def _mine_rule3_statcheck(text: str) -> list[dict[str, object]]:
             res = compute_stat_p_interval(test_type, gd["stat"], df_vals)
             if res is None:
                 continue
-            p_min, p_max, _ = res
-            is_bad, comp_p = check_p_contradiction((p_min, p_max), gd["op"], gd["pval"])
+            p_min, p_max, exact_p = res
+            is_bad, _ = check_p_contradiction((p_min, p_max), gd["op"], gd["pval"])
             if not is_bad:
                 continue
-            if test_type == "z" and has_exact and abs(float(gd["pval"]) - comp_p) <= 0.05:
+            if test_type == "z" and has_exact and abs(float(gd["pval"]) - exact_p) <= 0.05:
                 continue
-            findings.append(
-                {
-                    "rule": "RULE_3_STATCHECK",
-                    "table_index": None,
-                    "error_type": "STAT_CONSISTENCY",
-                    "claim_text": match.group(0),
-                    "reported_value": float(gd["pval"]),
-                    "computed_value": round(comp_p, 6),
-                    "tolerance": 0.01,
-                    "evidence": f"{match.group(0)} yields p in [{p_min:.6f}, {p_max:.6f}]",
-                }
-            )
+            finding: dict[str, object] = {
+                "rule": "RULE_3_STATCHECK",
+                "table_index": None,
+                "error_type": "STAT_CONSISTENCY",
+                "claim_text": match.group(0),
+                "reported_value": float(gd["pval"]),
+                "computed_value": round(exact_p, 6),
+                "tolerance": 0.01,
+                "evidence": f"{match.group(0)} yields p in [{p_min:.6f}, {p_max:.6f}] (exact {exact_p:.6f})",
+            }
+            if test_type in ("t", "z", "r"):
+                finding["alt_computed_values"] = [round(exact_p / 2.0, 6)]
+            findings.append(finding)
     return findings
 
 
@@ -526,16 +527,18 @@ def mine_organic_candidates(in_jsonl: Path, out_jsonl: Path) -> dict[str, int]:
             for f in findings:
                 rule_counts[f["rule"]] += 1
 
-            gt_findings = [
-                {
+            gt_findings = []
+            for f in findings:
+                gt_item: dict[str, object] = {
                     "error_type": f["error_type"],
                     "claim_text": f["claim_text"],
                     "reported_value": f["reported_value"],
                     "computed_value": f["computed_value"],
                     "tolerance": f["tolerance"],
                 }
-                for f in findings
-            ]
+                if f.get("alt_computed_values"):
+                    gt_item["alt_computed_values"] = f["alt_computed_values"]
+                gt_findings.append(gt_item)
             candidate = {
                 "doc_id": rec["doc_id"],
                 "source": "pmc_oa",
