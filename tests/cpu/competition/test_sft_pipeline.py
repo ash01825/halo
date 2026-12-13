@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from scripts.competition import build_sft_dataset as bld
 from scripts.competition import generate_sft_data as gen
 from scripts.competition.build_sft_dataset import build_sft_dataset
 from scripts.competition.protocol import SYSTEM_PROMPT, TOOLS_JSON
@@ -357,3 +358,140 @@ def test_build_sft_dataset_clean_ratio_cap_preserves_traps(tmp_path: Path) -> No
     assert origins.count("clean_ulp_trap") == 2
     assert origins.count("clean_trap") == 1
     assert origins.count("clean") == 1
+
+
+@pytest.mark.cpu
+def test_filter_length_transformers_v5_and_wire_form_tool_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeTokenizer:
+        def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False, **kwargs):
+            assert tokenize is False
+            for m in messages:
+                for tc in m.get("tool_calls") or []:
+                    assert isinstance(tc["function"]["arguments"], dict)
+            return json.dumps(messages)
+
+        def __call__(self, text, add_special_tokens=False):
+            # 1 token per 2 chars so we can test exact max_tokens threshold cleanly.
+            return {"input_ids": list(range(len(text) // 2))}
+
+    class _FakeAutoTokenizer:
+        @staticmethod
+        def from_pretrained(_model_id: str):
+            return _FakeTokenizer()
+
+    monkeypatch.setattr(bld, "AutoTokenizer", _FakeAutoTokenizer)
+
+    def _row(rid: str, cik: str, code_len: int) -> dict[str, object]:
+        return {
+            "id": rid,
+            "source": "sec_edgar",
+            "origin": "clean",
+            "metadata": {"cik": cik, "company_name": f"Co {cik}"},
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": "Audit"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "run_python", "arguments": json.dumps({"code": "x" * code_len})},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "exit_code=0\nstdout:\n500"},
+                {"role": "user", "content": "Respond."},
+                {"role": "assistant", "content": _VALID_T2_CLEAN},
+            ],
+            "tools": TOOLS_JSON,
+        }
+
+    train_raw = tmp_path / "train_len.jsonl"
+    train_raw.write_text(
+        "\n".join([json.dumps(_row("short_row", "cik_1", 10)), json.dumps(_row("long_row", "cik_2", 3000))]) + "\n",
+        encoding="utf-8",
+    )
+    stats = build_sft_dataset(
+        train_sft_jsonl=train_raw,
+        val_sft_jsonl=None,
+        out_dir=tmp_path / "out_len",
+        tokenizer_id="fake/nemotron",
+        max_tokens=1200,
+        skip_replay=True,
+    )
+    assert stats["train_total"] == 1
+    assert stats["train_dropped_length"] == 1
+
+
+@pytest.mark.cpu
+def test_resume_retries_api_errors_and_sanitizes_partial_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    in_jsonl = tmp_path / "in.jsonl"
+    out_jsonl = tmp_path / "out.jsonl"
+    rej_jsonl = tmp_path / "rej.jsonl"
+    summary_json = tmp_path / "summary.json"
+
+    items = [
+        _sample_audit_item("id_ok", "001"),
+        _sample_audit_item("id_rej_perm", "002"),
+        _sample_audit_item("id_api_err", "003"),
+    ]
+    in_jsonl.write_text("\n".join(json.dumps(x) for x in items) + "\n", encoding="utf-8")
+
+    # Simulate partial trailing corrupt JSON without newline in out_jsonl, and an api_error in rej_jsonl.
+    valid_ok_line = json.dumps(
+        {
+            "id": "id_ok",
+            "source": "sec_edgar",
+            "origin": "clean",
+            "t1_comp_tokens": 100,
+            "t2_comp_tokens": 50,
+        }
+    )
+    out_jsonl.write_text(valid_ok_line + '\n{"id": "truncated_crash', encoding="utf-8")
+    rej_jsonl.write_text(
+        "\n".join(
+            [
+                json.dumps({"id": "id_rej_perm", "reject_reason": "low_reward:-1.0"}),
+                json.dumps({"id": "id_api_err", "reject_reason": "api_error"}),
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    retried_ids: list[str] = []
+
+    def _fake_gen(client, item, *args, **kwargs):
+        retried_ids.append(str(item["id"]))
+        return (
+            {
+                "id": item["id"],
+                "source": item["source"],
+                "origin": item["origin"],
+                "messages": [{"role": "system", "content": SYSTEM_PROMPT}],
+                "tools": TOOLS_JSON,
+                "t1_comp_tokens": 90,
+                "t2_comp_tokens": 40,
+            },
+            {"id": item["id"], "accepted": True},
+        )
+
+    monkeypatch.setenv("NEBIUS_API_KEY", "dummy-test-key")
+    monkeypatch.setattr(gen, "generate_single_trajectory", _fake_gen)
+
+    summary = gen.run_generation(
+        input_jsonl=in_jsonl,
+        out_jsonl=out_jsonl,
+        rejected_jsonl=rej_jsonl,
+        summary_json=summary_json,
+        base_url="https://api.tokenfactory.nebius.com/v1/",
+        turn1_model="Qwen/Qwen3.8-27B",
+        turn2_model="Qwen/Qwen3.8-27B",
+        concurrency=1,
+        resume=True,
+    )
+    assert retried_ids == ["id_api_err"]
+    assert summary["accepted_count"] == 2
+    assert summary["rejected_count"] == 1
+    assert summary["total_processed"] == 3

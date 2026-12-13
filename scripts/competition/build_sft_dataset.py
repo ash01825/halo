@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import random
@@ -145,6 +146,32 @@ def _check_id_disjoint(a: list[dict[str, object]], b: list[dict[str, object]], l
         raise ValueError(f"ID overlap ({label}): {overlap[:10]}")
 
 
+def _messages_for_template(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Parse OpenAI wire-form JSON string `function.arguments` into dicts for Jinja chat templates."""
+    out: list[dict[str, object]] = []
+    for msg in messages:
+        copied = dict(msg)
+        tcs = copied.get("tool_calls")
+        if isinstance(tcs, list):
+            parsed_tcs: list[dict[str, object]] = []
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                tc_copy = dict(tc)
+                fn = tc_copy.get("function")
+                if isinstance(fn, dict):
+                    fn_copy = dict(fn)
+                    raw_args = fn_copy.get("arguments")
+                    if isinstance(raw_args, str):
+                        with contextlib.suppress(json.JSONDecodeError):
+                            fn_copy["arguments"] = json.loads(raw_args)
+                    tc_copy["function"] = fn_copy
+                parsed_tcs.append(tc_copy)
+            copied["tool_calls"] = parsed_tcs
+        out.append(copied)
+    return out
+
+
 def _filter_length(
     rows: list[dict[str, object]],
     max_chars: int,
@@ -169,11 +196,12 @@ def _filter_length(
         msgs = r["messages"]
         tools_val = r.get("tools")
         if tokenizer is not None:
-            kwargs: dict[str, object] = {"tokenize": True, "add_generation_prompt": False}
+            kwargs: dict[str, object] = {"tokenize": False, "add_generation_prompt": False}
             if tools_val:
                 kwargs["tools"] = json.loads(str(tools_val))
-            tok_ids = tokenizer.apply_chat_template(msgs, **kwargs)
-            if len(tok_ids) > max_tokens:
+            rendered = tokenizer.apply_chat_template(_messages_for_template(msgs), **kwargs)
+            n_tokens = len(tokenizer(rendered, add_special_tokens=False)["input_ids"])
+            if n_tokens > max_tokens:
                 dropped += 1
                 continue
         elif _row_char_length(msgs, str(tools_val) if tools_val else None) > max_chars:

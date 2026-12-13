@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -36,6 +37,7 @@ _TEACHER_STEERING_ADDENDUM = (
     "Additional methodological discipline (apply silently; never mention these rules):\n"
     "- Turn 1: Emit exactly ONE `run_python` call immediately. Do NOT compute sums or statistics mentally first.\n"
     "- Python style: Use `from decimal import Decimal` or `from decimal import Decimal as D` (never `D = Decimal`). "
+    "Keep scripts compact using loops/tuples rather than repetitive boilerplate. "
     "Always print computed numbers to stdout (never print only 'ok' or 'done').\n"
     "- Multi-addend ULP rounding bounds: When summing k numbers displayed at step `ulp` (1 for integers, 0.1 for 1dp, "
     "0.01 for 2dp), each addend and the total can carry +-0.5*ulp rounding error, so the valid rounding tolerance is "
@@ -178,7 +180,9 @@ def generate_single_trajectory(
                 retried = True
                 append_retry_instruction(api_messages, native)
                 append_retry_instruction(clean_messages, native)
-                msg1b, fin1b, toks1b = _chat(client, t1_m, api_messages, max_t1_tokens, temp, tool_choice="auto")
+                msg1b, fin1b, toks1b = _chat(
+                    client, t1_m, api_messages, min(max_t1_tokens, 3072), temp, tool_choice="auto"
+                )
                 truncated = truncated or (fin1b == "length")
                 t1_comp_toks += toks1b
                 wire1b = _wire_tool_calls(msg1b)
@@ -225,6 +229,8 @@ def generate_single_trajectory(
                 "reject_reason": "api_error",
                 "api_error": api_error,
             }
+            if attempt < max(1, max_attempts):
+                time.sleep(min(2**attempt, 8))
             continue
 
         grounding = (
@@ -295,6 +301,34 @@ def generate_single_trajectory(
     return None, last_diag
 
 
+def _sanitize_jsonl(path: Path) -> None:
+    """Drop any truncated/corrupt trailing JSONL line and guarantee trailing newline before appending."""
+    if not path.exists():
+        return
+    raw = path.read_text(encoding="utf-8")
+    if not raw:
+        return
+    clean_lines: list[str] = []
+    dropped = 0
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                clean_lines.append(json.dumps(obj, ensure_ascii=False))
+            else:
+                dropped += 1
+        except json.JSONDecodeError:
+            dropped += 1
+    if dropped or not raw.endswith("\n"):
+        if dropped:
+            logger.warning("Sanitized %s: dropped %d corrupt/truncated line(s)", path, dropped)
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.write_text("\n".join(clean_lines) + ("\n" if clean_lines else ""), encoding="utf-8")
+        os.replace(tmp, path)
+
+
 def _load_existing_ids(paths: list[Path]) -> set[str]:
     seen: set[str] = set()
     for p in paths:
@@ -305,6 +339,8 @@ def _load_existing_ids(paths: list[Path]) -> set[str]:
                 continue
             try:
                 obj = json.loads(line)
+                if not isinstance(obj, dict) or obj.get("reject_reason") == "api_error":
+                    continue
                 if obj.get("id") is not None:
                     seen.add(str(obj["id"]))
             except json.JSONDecodeError:
@@ -347,8 +383,12 @@ def run_generation(
     rejected_jsonl.parent.mkdir(parents=True, exist_ok=True)
     summary_json.parent.mkdir(parents=True, exist_ok=True)
 
-    already_done = _load_existing_ids([out_jsonl, rejected_jsonl]) if resume else set()
-    if not resume:
+    if resume:
+        _sanitize_jsonl(out_jsonl)
+        _sanitize_jsonl(rejected_jsonl)
+        already_done = _load_existing_ids([out_jsonl, rejected_jsonl])
+    else:
+        already_done = set()
         out_jsonl.write_text("", encoding="utf-8")
         rejected_jsonl.write_text("", encoding="utf-8")
 
@@ -394,8 +434,22 @@ def run_generation(
             if idx % 25 == 0 or idx == len(pending):
                 logger.info("Progress %d/%d (new_ok=%d, new_rej=%d)", idx, len(pending), new_accepted, new_rejected)
 
-    all_ok = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
-    all_rej = [json.loads(line) for line in rejected_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    ok_by_id: dict[str, dict[str, object]] = {}
+    for line in out_jsonl.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        ok_by_id[str(obj.get("id"))] = obj
+    rej_by_id: dict[str, dict[str, object]] = {}
+    for line in rejected_jsonl.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        rid = str(obj.get("id"))
+        if rid not in ok_by_id:
+            rej_by_id[rid] = obj
+    all_ok = list(ok_by_id.values())
+    all_rej = list(rej_by_id.values())
     total_seen = len(all_ok) + len(all_rej)
     summary = {
         "input_jsonl": str(input_jsonl),
