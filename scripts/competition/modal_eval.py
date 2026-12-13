@@ -1,7 +1,6 @@
 """Modal runner for Halo<->vLLM token-ID parity and Nemotron-3.5-Lightning H200 evals."""
 
 import copy
-from functools import partial
 import json
 import os
 import shutil
@@ -10,6 +9,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from functools import partial
 from pathlib import Path
 
 import modal

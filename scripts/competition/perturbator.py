@@ -691,7 +691,7 @@ def build_audit_dataset(
     rng.shuffle(trap_docs)
     rng.shuffle(std_docs)
 
-    n_ulp_clean = max(1, min(len(ulp_eligible_sec), round(len(ulp_eligible_sec) * 0.65))) if ulp_eligible_sec else 0
+    n_ulp_clean = max(1, min(len(ulp_eligible_sec), round(len(ulp_eligible_sec) * clean_ratio))) if ulp_eligible_sec else 0
     reserved_clean = (
         ulp_eligible_sec[:n_ulp_clean]
         + trap_docs[: len(trap_docs) // 2]

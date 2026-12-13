@@ -142,7 +142,7 @@ def _detect_unit_scale(text_blobs: list[str]) -> str:
 def _parse_statement_html(html: str) -> dict[str, object] | None:
     """Parse an SEC FilingSummary statement R*.htm table into structured headers, rows, footnotes."""
     try:
-        doc = lxml_html.fromstring(html)
+        doc = lxml_html.document_fromstring(html)
     except (etree.ParserError, ValueError):
         return None
     report_tables = doc.xpath(".//table[contains(concat(' ', normalize-space(@class), ' '), ' report ')]")

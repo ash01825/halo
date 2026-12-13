@@ -14,13 +14,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-
-from scripts.competition import python_sandbox as sandbox
 from lxml import etree
 
+from scripts.competition import python_sandbox as sandbox
 from scripts.competition.eval_auditor import run_eval
 from scripts.competition.eval_retention import _extract_gsm8k_number, _strip_think, check_ifeval_constraint
-from scripts.competition.numeric_parsing import audit_sec_statement_totals, extract_nontrivial_numbers, parse_financial_number
+from scripts.competition.numeric_parsing import (
+    audit_sec_statement_totals,
+    extract_nontrivial_numbers,
+    parse_financial_number,
+)
 from scripts.competition.perturbator import (
     ROUNDING_NOTE,
     _sec_has_totals,
@@ -34,7 +37,12 @@ from scripts.competition.perturbator import _perturb_sec_arithmetic_sum as pertu
 from scripts.competition.perturbator import _perturb_sec_percentage as perturb_sec_pct
 from scripts.competition.perturbator import _perturb_sec_sign_flip as perturb_sign
 from scripts.competition.pmc_oa import _extract_clean_element_text
-from scripts.competition.pmc_organic_miner import STAT_PATTERNS, check_p_contradiction, compute_stat_p_interval, mine_pmc_record
+from scripts.competition.pmc_organic_miner import (
+    STAT_PATTERNS,
+    check_p_contradiction,
+    compute_stat_p_interval,
+    mine_pmc_record,
+)
 from scripts.competition.protocol import TURN2_INSTRUCTION, build_parity_rows, build_sft_row
 from scripts.competition.python_sandbox import run_python_sandbox
 from scripts.competition.sec_edgar import _detect_unit_scale, _parse_statement_html
@@ -606,7 +614,7 @@ def test_day1_hardening_regressions(tmp_path):
 
     # 4. Perturbator tolerance gaps, built-JSONL leakage guard, protocol reasoning_content, verifier, retention.
     assert perturb_pmc_sum({"doc_id": "p3", "tables": [{"headers": [["", "N"]], "rows": [
-        ["A", "1000"], ["B", "1500"], ["Total", "2500"]]}]}, random.Random(0))[2][0]["reported_value"] != 2504.0
+        ["A", "1000"], ["B", "1000"], ["C", "500"], ["Total", "2500"]]}]}, random.Random(0))[2][0]["reported_value"] >= 2575.0
     assert perturb_sec_pct({"headers": [["", "2024", "2023"]], "rows": [
         ["Rev", "50", "12"], ["Other", "20", "10"]]}, random.Random(0)) is None
     with pytest.raises(ValueError, match="leakage"):
