@@ -1,0 +1,359 @@
+#!/usr/bin/env python
+"""Unit tests for Nebius SFT trajectory generation and Halo 1.3.1 SFT dataset assembly."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from scripts.competition import generate_sft_data as gen
+from scripts.competition.build_sft_dataset import build_sft_dataset
+from scripts.competition.protocol import SYSTEM_PROMPT, TOOLS_JSON
+
+
+def _sample_audit_item(item_id: str = "item_clean_1", cik: str = "0000001234", verdict: str = "CLEAN") -> dict[str, object]:
+    doc = (
+        "Revenue breakdown (in millions): Product A = 142, Product B = 158, Product C = 200, "
+        "Total revenue = 500. Net income = 85."
+    )
+    gt = (
+        {"verdict": "CLEAN", "findings": []}
+        if verdict == "CLEAN"
+        else {
+            "verdict": "ERROR_FOUND",
+            "findings": [
+                {
+                    "error_type": "ARITHMETIC_SUM",
+                    "claim_text": "Total revenue = 500",
+                    "reported_value": 510.0,
+                    "computed_value": 500.0,
+                    "tolerance": 0.5,
+                }
+            ],
+        }
+    )
+    return {
+        "id": item_id,
+        "source": "sec_edgar",
+        "origin": "clean",
+        "wrapper": "markdown_table",
+        "length_bucket": "short",
+        "split": "train_val",
+        "metadata": {"cik": cik, "company_name": f"Co {cik}"},
+        "document_text": doc,
+        "ground_truth": gt,
+    }
+
+
+def _make_choice(
+    content: str = "",
+    tool_calls: list[dict[str, object]] | None = None,
+    reasoning_content: str | None = None,
+    finish_reason: str = "stop",
+    completion_tokens: int = 120,
+) -> SimpleNamespace:
+    tcs = []
+    for tc in tool_calls or []:
+        tcs.append(
+            SimpleNamespace(
+                id=tc["id"],
+                type="function",
+                function=SimpleNamespace(name=tc["name"], arguments=tc["arguments"]),
+            )
+        )
+    msg = SimpleNamespace(content=content, tool_calls=tcs, reasoning_content=reasoning_content)
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=msg, finish_reason=finish_reason)],
+        usage=SimpleNamespace(completion_tokens=completion_tokens),
+    )
+
+
+class _FakeClient:
+    def __init__(self, responses: list[SimpleNamespace]) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict[str, object]] = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def _create(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.responses.pop(0)
+
+
+_VALID_PY = (
+    "from decimal import Decimal\n"
+    "s = Decimal('142') + Decimal('158') + Decimal('200')\n"
+    "print(f'computed={s}, reported=500, net=85')\n"
+)
+_VALID_T2_CLEAN = 'All line items sum cleanly to 500.\n```json\n{"verdict": "CLEAN", "findings": []}\n```'
+
+
+@pytest.mark.cpu
+def test_steering_stripped_and_turn2_reasoning_preserved() -> None:
+    item = _sample_audit_item()
+    client = _FakeClient(
+        [
+            _make_choice(
+                content="",
+                tool_calls=[{"id": "call_1", "name": "run_python", "arguments": json.dumps({"code": _VALID_PY})}],
+                reasoning_content="Turn-1 internal thought that must NOT be saved.",
+                finish_reason="tool_calls",
+            ),
+            _make_choice(
+                content=_VALID_T2_CLEAN,
+                reasoning_content="142 + 158 + 200 = 500 exactly, matches reported.",
+                finish_reason="stop",
+            ),
+        ]
+    )
+
+    accepted, diag = gen.generate_single_trajectory(
+        client, item, "Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B", turn2_enable_thinking=True
+    )
+    assert diag["accepted"] is True
+    assert accepted is not None
+
+    # API Turn 1 received teacher steering, while saved SFT row has exact SYSTEM_PROMPT.
+    assert "Additional methodological discipline" in client.calls[0]["messages"][0]["content"]
+    assert accepted["messages"][0]["content"] == SYSTEM_PROMPT
+    assert accepted["tools"] == TOOLS_JSON
+
+    # Turn-1 assistant omits reasoning_content; Turn-2 assistant preserves it.
+    t1_asst = accepted["messages"][2]
+    t2_asst = accepted["messages"][-1]
+    assert t1_asst["role"] == "assistant"
+    assert "reasoning_content" not in t1_asst
+    assert t2_asst["role"] == "assistant"
+    assert t2_asst["reasoning_content"] == "142 + 158 + 200 = 500 exactly, matches reported."
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("code", "t2_content", "t2_finish", "t2_extra_call", "expected_reason_prefix"),
+    [
+        (_VALID_PY, 'Wrong.\n```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "ARITHMETIC_SUM", "claim_text": "500", "reported_value": 500, "computed_value": 400, "tolerance": 0.5}]}\n```', "stop", False, "low_reward:"),
+        ("print('ok')\n", _VALID_T2_CLEAN, "stop", False, "ungrounded:"),
+        (_VALID_PY, _VALID_T2_CLEAN, "stop", True, "turn2_extra_call"),
+        (_VALID_PY, _VALID_T2_CLEAN, "length", False, "truncated"),
+        (_VALID_PY, "Per rule 4 above:\n" + _VALID_T2_CLEAN, "stop", False, "leaked_steering"),
+    ],
+)
+def test_acceptance_gate_rejections(
+    code: str,
+    t2_content: str,
+    t2_finish: str,
+    t2_extra_call: bool,
+    expected_reason_prefix: str,
+) -> None:
+    item = _sample_audit_item()
+    t2_calls = [{"id": "call_2", "name": "run_python", "arguments": json.dumps({"code": _VALID_PY})}] if t2_extra_call else []
+    client = _FakeClient(
+        [
+            _make_choice(tool_calls=[{"id": "call_1", "name": "run_python", "arguments": json.dumps({"code": code})}], finish_reason="tool_calls"),
+            _make_choice(content=t2_content, tool_calls=t2_calls, reasoning_content="brief check", finish_reason=t2_finish),
+        ]
+    )
+
+    accepted, diag = gen.generate_single_trajectory(client, item, "Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B", max_attempts=1)
+    assert accepted is None
+    assert diag["accepted"] is False
+    assert str(diag["reject_reason"]).startswith(expected_reason_prefix)
+
+
+@pytest.mark.cpu
+def test_resume_skips_completed_and_rejected_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    in_jsonl = tmp_path / "in.jsonl"
+    out_jsonl = tmp_path / "out.jsonl"
+    rej_jsonl = tmp_path / "rej.jsonl"
+    summary_json = tmp_path / "summary.json"
+
+    items = [_sample_audit_item("id_done_ok", "001"), _sample_audit_item("id_done_rej", "002"), _sample_audit_item("id_new", "003")]
+    in_jsonl.write_text("\n".join(json.dumps(x) for x in items) + "\n", encoding="utf-8")
+
+    # Pre-populate id_done_ok and id_done_rej
+    out_jsonl.write_text(json.dumps({"id": "id_done_ok", "source": "sec_edgar", "origin": "clean", "t1_comp_tokens": 100, "t2_comp_tokens": 50}) + "\n", encoding="utf-8")
+    rej_jsonl.write_text(json.dumps({"id": "id_done_rej", "reject_reason": "low_reward:-1.0"}) + "\n", encoding="utf-8")
+
+    called_ids: list[str] = []
+
+    def _fake_gen(client, item, *args, **kwargs):
+        called_ids.append(str(item["id"]))
+        return (
+            {
+                "id": item["id"],
+                "source": item["source"],
+                "origin": item["origin"],
+                "messages": [{"role": "system", "content": SYSTEM_PROMPT}],
+                "tools": TOOLS_JSON,
+                "t1_comp_tokens": 80,
+                "t2_comp_tokens": 40,
+            },
+            {"id": item["id"], "accepted": True},
+        )
+
+    monkeypatch.setenv("NEBIUS_API_KEY", "dummy-test-key")
+    monkeypatch.setattr(gen, "generate_single_trajectory", _fake_gen)
+
+    summary = gen.run_generation(
+        input_jsonl=in_jsonl,
+        out_jsonl=out_jsonl,
+        rejected_jsonl=rej_jsonl,
+        summary_json=summary_json,
+        base_url="https://api.tokenfactory.nebius.com/v1/",
+        turn1_model="Qwen/Qwen3.8-27B",
+        turn2_model="Qwen/Qwen3.8-27B",
+        concurrency=1,
+        resume=True,
+    )
+    assert called_ids == ["id_new"]
+    assert summary["accepted_count"] == 2
+    assert summary["rejected_count"] == 1
+
+
+@pytest.mark.cpu
+def test_build_sft_dataset_schema_replay_and_disjoint_guard(tmp_path: Path) -> None:
+    train_raw = tmp_path / "train_sft.jsonl"
+    val_raw = tmp_path / "val_sft.jsonl"
+    replay_raw = tmp_path / "replay.jsonl"
+    test_holdout = tmp_path / "test.jsonl"
+    out_dir = tmp_path / "out"
+
+    def _accepted(rid: str, cik: str) -> dict[str, object]:
+        return {
+            "id": rid,
+            "source": "sec_edgar",
+            "origin": "clean",
+            "metadata": {"cik": cik, "company_name": f"Co {cik}"},
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": "Audit 142 + 158 = 300"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "exit_code=0\nstdout:\n300"},
+                {"role": "user", "content": "Respond."},
+                {"role": "assistant", "content": _VALID_T2_CLEAN, "reasoning_content": "Checked."},
+            ],
+            "tools": TOOLS_JSON,
+        }
+
+    train_rows = [_accepted(f"tr_{i}", f"cik_tr_{i}") for i in range(8)]
+    val_rows = [_accepted("va_0", "cik_va_0")]
+    replay_rows = [
+        {"id": f"rep_{i}", "source": "replay_gsm8k", "messages": [{"role": "user", "content": f"Q{i}"}, {"role": "assistant", "content": f"A{i} #### {i}"}]}
+        for i in range(4)
+    ]
+    holdout_rows = [_sample_audit_item("te_0", cik="cik_te_0")]
+
+    train_raw.write_text("\n".join(json.dumps(r) for r in train_rows) + "\n", encoding="utf-8")
+    val_raw.write_text("\n".join(json.dumps(r) for r in val_rows) + "\n", encoding="utf-8")
+    replay_raw.write_text("\n".join(json.dumps(r) for r in replay_rows) + "\n", encoding="utf-8")
+    test_holdout.write_text("\n".join(json.dumps(r) for r in holdout_rows) + "\n", encoding="utf-8")
+
+    stats = build_sft_dataset(
+        train_sft_jsonl=train_raw,
+        val_sft_jsonl=val_raw,
+        out_dir=out_dir,
+        disjoint_from=[test_holdout],
+        replay_ratio=0.20,
+        replay_local_jsonl=replay_raw,
+    )
+    assert stats["train_audit"] == 8
+    assert stats["train_replay"] == 2
+    assert stats["train_total"] == 10
+    assert stats["val_total"] == 1
+
+    out_rows = [json.loads(line) for line in (out_dir / "train.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert all(isinstance(r["messages"], str) for r in out_rows)
+    audit_tools = [r["tools"] for r in out_rows if r["origin"] != "general_replay"]
+    replay_tools = [r["tools"] for r in out_rows if r["origin"] == "general_replay"]
+    assert all(t == TOOLS_JSON for t in audit_tools)
+    assert all(t is None for t in replay_tools)
+
+    # Disjointness guard must raise if holdout shares a CIK
+    leaky_holdout = tmp_path / "leaky_test.jsonl"
+    leaky_holdout.write_text(json.dumps(_sample_audit_item("te_leak", cik="cik_tr_0")) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="leakage"):
+        build_sft_dataset(
+            train_sft_jsonl=train_raw,
+            val_sft_jsonl=val_raw,
+            out_dir=tmp_path / "out_leak",
+            disjoint_from=[leaky_holdout],
+            skip_replay=True,
+        )
+
+
+@pytest.mark.cpu
+def test_turn2_reasoning_stripped_when_thinking_disabled() -> None:
+    item = _sample_audit_item()
+    client = _FakeClient(
+        [
+            _make_choice(
+                tool_calls=[{"id": "call_1", "name": "run_python", "arguments": json.dumps({"code": _VALID_PY})}],
+                finish_reason="tool_calls",
+            ),
+            _make_choice(
+                content=_VALID_T2_CLEAN,
+                reasoning_content="Hidden fallback CoT that must not leak when thinking is disabled.",
+                finish_reason="stop",
+            ),
+        ]
+    )
+    accepted, diag = gen.generate_single_trajectory(
+        client, item, "Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B", turn2_enable_thinking=False
+    )
+    assert diag["accepted"] is True
+    assert accepted is not None
+    assert "reasoning_content" not in accepted["messages"][-1]
+
+
+@pytest.mark.cpu
+def test_build_sft_dataset_clean_ratio_cap_preserves_traps(tmp_path: Path) -> None:
+    train_raw = tmp_path / "train_sft.jsonl"
+    out_dir = tmp_path / "out_bal"
+
+    err_t2 = (
+        'Mismatch.\n```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "ARITHMETIC_SUM", '
+        '"claim_text": "500", "reported_value": 510, "computed_value": 500, "tolerance": 0.5}]}\n```'
+    )
+
+    def _row(rid: str, cik: str, origin: str, content: str) -> dict[str, object]:
+        return {
+            "id": rid,
+            "source": "sec_edgar",
+            "origin": origin,
+            "metadata": {"cik": cik, "company_name": f"Co {cik}"},
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": "Audit"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "exit_code=0\nstdout:\n500"},
+                {"role": "user", "content": "Respond."},
+                {"role": "assistant", "content": content},
+            ],
+            "tools": TOOLS_JSON,
+        }
+
+    rows = (
+        [_row(f"err_{i}", f"cik_e_{i}", "perturbed", err_t2) for i in range(6)]
+        + [_row(f"ulp_{i}", f"cik_u_{i}", "clean_ulp_trap", _VALID_T2_CLEAN) for i in range(2)]
+        + [_row("trap_0", "cik_t_0", "clean_trap", _VALID_T2_CLEAN)]
+        + [_row(f"plain_{i}", f"cik_p_{i}", "clean", _VALID_T2_CLEAN) for i in range(7)]
+    )
+    train_raw.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    # 6 error rows with target_clean_ratio=0.40 -> max_clean = round(6 * 0.4 / 0.6) = 4
+    # 3 protected clean (2 ulp + 1 trap) + 1 plain clean = 4 total clean (6 plain clean dropped).
+    stats = build_sft_dataset(
+        train_sft_jsonl=train_raw,
+        val_sft_jsonl=None,
+        out_dir=out_dir,
+        target_clean_ratio=0.40,
+        skip_replay=True,
+    )
+    assert stats["train_audit"] == 10
+    assert stats["train_dropped_clean_balance"] == 6
+    assert stats["train_audit_clean_ratio"] == 0.4
+    out_rows = [json.loads(line) for line in (out_dir / "train.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    origins = [r["origin"] for r in out_rows]
+    assert origins.count("clean_ulp_trap") == 2
+    assert origins.count("clean_trap") == 1
+    assert origins.count("clean") == 1
