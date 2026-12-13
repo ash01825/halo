@@ -17,7 +17,10 @@ if len(Path(__file__).resolve().parents) > 2:
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
 
-from scripts.competition.build_sft_dataset import build_sft_dataset  # noqa: E402
+try:
+    from scripts.competition.build_sft_dataset import build_sft_dataset  # noqa: E402
+except ImportError:
+    build_sft_dataset = None
 
 MODEL_ID_DEFAULT = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
 SFT_DATASET_REPO_DEFAULT = "ash01825/halo-audit-sft"
@@ -148,6 +151,9 @@ def prepare_and_verify_sft(
 ) -> dict[str, object]:
     """Run in-container ruff/CPU tests, exact tokenizer filtering, and private HF dataset upload."""
     from datasets import load_dataset  # noqa: PLC0415
+
+    if build_sft_dataset is None:
+        raise RuntimeError("scripts.competition.build_sft_dataset is unavailable inside prep_image")
 
     volume.reload()
     for sub in ("hf", "hf/hub", "hf/datasets", "sft_built"):
