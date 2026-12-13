@@ -603,7 +603,7 @@ def score_audit_response(
     f1 = (2.0 * precision * recall / (precision + recall)) if tp > 0 else 0.0
     extra_spurious = len(pred_findings) - tp
 
-    reward = 0.2 + (0.7 * f1) + (0.1 * type_match) - (0.15 * extra_spurious)
+    reward = (-0.5 - 0.15 * extra_spurious) if tp == 0 else (0.2 + (0.7 * f1) + (0.1 * type_match) - (0.15 * extra_spurious))
     if not grounded:
         reward = min(0.0, reward - 0.4)
     reward = max(-1.0, min(1.0, round(reward, 6)))

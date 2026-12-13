@@ -24,11 +24,11 @@ def expand_table_grid(
         row_cells: list[str] = []
         col_idx = 0
 
-        def _drain_active() -> None:
+        def _drain_active(cells: list[str] = row_cells) -> None:
             nonlocal col_idx
             while col_idx in active_spans:
                 rem, txt = active_spans[col_idx]
-                row_cells.append(txt if repeat_rowspan else "")
+                cells.append(txt if repeat_rowspan else "")
                 if rem <= 1:
                     del active_spans[col_idx]
                 else:

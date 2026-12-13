@@ -406,8 +406,7 @@ def run_python_sandbox(
             proc = subprocess.run(
                 [sandbox_py, "-I", "-c", driver],
                 input=code.encode("utf-8"),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                capture_output=True,
                 cwd=tmpdir,
                 env=clean_env,
                 timeout=timeout_sec,

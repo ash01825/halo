@@ -319,12 +319,12 @@ def _mine_rule2_n_pct(tbl: dict[str, object], tbl_idx: int) -> list[dict[str, ob
         # Track contiguous categorical sub-blocks to detect complete-case missingness (sum(p) ~ 100% at sum(n) < N).
         block_np: list[tuple[int, float]] = []
 
-        def _is_complete_case_block(entries: list[tuple[int, float]]) -> bool:
+        def _is_complete_case_block(entries: list[tuple[int, float]], col_denom: int = denom) -> bool:
             if len(entries) < 2:
                 return False
             sub_n = sum(n for n, _ in entries)
             sub_p = sum(p for _, p in entries)
-            if sub_n <= 0 or sub_n >= denom or not (98.0 <= sub_p <= 102.0):
+            if sub_n <= 0 or sub_n >= col_denom or not (98.0 <= sub_p <= 102.0):
                 return False
             return all(abs(p - (100.0 * n / sub_n)) <= 1.5 for n, p in entries)
 

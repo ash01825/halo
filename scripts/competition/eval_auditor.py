@@ -151,6 +151,7 @@ def _evaluate_single_item(
                     or not check_ast_grounding(code, doc_text, exec_res)["grounded"]
                 ):
                     code, exec_res, native = code2, res2, native2
+                append_turn2_instruction(messages)
                 _chat(client, model, messages, turn2_max_tokens, seed, "turn2_final", log, tool_choice="none")
                 # Keep a verdict the Turn-2 reply already gave beside its extra call if the final answer has none.
                 if parse_verdict_json(log[-1]["content"])[0] is not None or parse_verdict_json(turn2_text)[0] is None:

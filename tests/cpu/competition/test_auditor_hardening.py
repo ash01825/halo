@@ -25,24 +25,32 @@ from scripts.competition.numeric_parsing import (
     parse_financial_number,
 )
 from scripts.competition.perturbator import (
+    _NARRATIVE_MARKERS,
     ROUNDING_NOTE,
+    _build_sec_ulp_trap,
     _sec_has_totals,
     build_audit_dataset,
     require_disjoint_splits,
+    sec_label_balance,
 )
 from scripts.competition.perturbator import _perturb_pmc_arithmetic_sum as perturb_pmc_sum
 from scripts.competition.perturbator import _perturb_pmc_percentage as perturb_pmc_pct
 from scripts.competition.perturbator import _perturb_pmc_stat_consistency as perturb_stat
 from scripts.competition.perturbator import _perturb_sec_arithmetic_sum as perturb_sum
+from scripts.competition.perturbator import _perturb_sec_cross_table as perturb_sec_xref
 from scripts.competition.perturbator import _perturb_sec_percentage as perturb_sec_pct
 from scripts.competition.perturbator import _perturb_sec_sign_flip as perturb_sign
+from scripts.competition.perturbator import _perturb_sec_unit_scale as perturb_sec_unit
 from scripts.competition.pmc_oa import _extract_clean_element_text
 from scripts.competition.pmc_organic_miner import (
     STAT_PATTERNS,
+    _mine_rule1_total_sums,
     check_p_contradiction,
     compute_stat_p_interval,
+    is_row_percentage_table,
     mine_pmc_record,
 )
+from scripts.competition.prompt_wrappers import WRAPPERS, render_document
 from scripts.competition.protocol import TURN2_INSTRUCTION, build_parity_rows, build_sft_row
 from scripts.competition.python_sandbox import run_python_sandbox
 from scripts.competition.sec_edgar import _detect_unit_scale, _parse_statement_html
@@ -116,8 +124,8 @@ def test_sec_narrative_and_rounding_note_carry_no_label(tmp_path):
         sub = [x for x in items if _sec_has_totals(raw_by_id[x["id"].split("__")[0]]) == has_tot]
         c_sub = [x for x in sub if x["ground_truth"]["verdict"] == "CLEAN"]
         e_sub = [x for x in sub if x["ground_truth"]["verdict"] == "ERROR_FOUND"]
-        c_rate = sum(any(m in x["document_text"] for m in ("In the accompanying summary note", "Management Discussion:", "Segment Summary Cross-Reference:")) for x in c_sub) / max(1, len(c_sub))
-        e_rate = sum(any(m in x["document_text"] for m in ("In the accompanying summary note", "Management Discussion:", "Segment Summary Cross-Reference:")) for x in e_sub) / max(1, len(e_sub))
+        c_rate = sum(any(m in x["document_text"] for m in _NARRATIVE_MARKERS) for x in c_sub) / max(1, len(c_sub))
+        e_rate = sum(any(m in x["document_text"] for m in _NARRATIVE_MARKERS) for x in e_sub) / max(1, len(e_sub))
         assert abs(c_rate - e_rate) <= 0.15
 
 
@@ -502,7 +510,7 @@ def scripted_server():
             msgs = body["messages"]
             doc = msgs[1]["content"].split("DOC_", 1)[1][0]
             last = msgs[-1]
-            if last["role"] == "tool" and body.get("tool_choice") == "none":
+            if body.get("tool_choice") == "none":
                 stage = "final"
             elif last["role"] == "user" and TURN2_INSTRUCTION in last["content"]:
                 stage = "turn2"
@@ -544,6 +552,7 @@ def test_the_evaluator_handles_turn2_calls_bad_args_and_scores_fp_apart_from_inv
     final_calls = [r for r in requests if r.get("tool_choice") == "none"]
     assert rows["E"]["turn2_extra_call"] and rows["E"]["format_valid"] and rows["E"]["tp"] == 1
     assert len(final_calls) == 2 and final_calls[0]["tools"][0]["function"]["name"] == "run_python"
+    assert all(r["messages"][-1]["role"] == "user" and TURN2_INSTRUCTION in r["messages"][-1]["content"] for r in final_calls)
     assert rows["A"]["turn2_extra_call"] and rows["A"]["format_valid"] and rows["A"]["tp"] == 1
     assert rows["B"]["retried"] and rows["B"]["format_valid"] and rows["B"]["code"] == _OK_CODE
     retry_request = next(r for r in requests if "script failed" in str(r["messages"][-1]["content"]))
@@ -637,6 +646,127 @@ def test_day1_hardening_regressions(tmp_path):
     # 5. Sandbox dataclass compile hook without recursion stall.
     sb_res = run_python_sandbox("from dataclasses import dataclass\n@dataclass\nclass R:\n    x: int\nprint(R(3).x)")
     assert sb_res["exit_code"] == 0 and sb_res["stdout"].strip() == "3"
+
+
+def test_score_audit_response_branches_and_hungarian_matching():
+    clean_gt = {"verdict": "CLEAN", "findings": []}
+    clean_ans = '```json\n{"verdict": "CLEAN", "findings": []}\n```'
+    err_one_ans = '```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "ARITHMETIC_SUM", "claim_text": "x", "reported_value": 100.0, "computed_value": 90.0, "tolerance": 0}]}\n```'
+    err_two_spurious = '```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "ARITHMETIC_SUM", "claim_text": "x", "reported_value": 100.0, "computed_value": 90.0, "tolerance": 0}, {"error_type": "ARITHMETIC_SUM", "claim_text": "y", "reported_value": 200.0, "computed_value": 180.0, "tolerance": 0}]}\n```'
+    assert score_audit_response(clean_ans, clean_gt, grounded=True)["reward"] == 1.0
+    assert score_audit_response(clean_ans, clean_gt, grounded=False)["reward"] == 0.2
+    assert score_audit_response(err_one_ans, clean_gt, grounded=True)["reward"] == -1.0
+
+    err_gt = {
+        "verdict": "ERROR_FOUND",
+        "findings": [{"error_type": "ARITHMETIC_SUM", "claim_text": "Total", "reported_value": 550.0, "computed_value": 500.0, "tolerance": 0.0}],
+    }
+    assert score_audit_response(clean_ans, err_gt, grounded=True)["reward"] == -0.8
+    tp0_one = score_audit_response(err_one_ans, err_gt, grounded=True)
+    assert tp0_one["tp"] == 0 and tp0_one["reward"] == -0.65
+    tp0_two = score_audit_response(err_two_spurious, err_gt, grounded=True)
+    assert tp0_two["tp"] == 0 and tp0_two["reward"] == -0.8
+    assert score_audit_response(err_one_ans, err_gt, grounded=False)["reward"] == -1.0
+
+    exact_one = '```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "ARITHMETIC_SUM", "claim_text": "Total", "reported_value": 550.0, "computed_value": 500.0, "tolerance": 0}]}\n```'
+    ungrounded_tp1 = score_audit_response(exact_one, err_gt, grounded=False)
+    assert ungrounded_tp1["tp"] == 1 and ungrounded_tp1["reward"] == 0.0
+
+    multi_gt = {
+        "verdict": "ERROR_FOUND",
+        "findings": [
+            {"error_type": "ARITHMETIC_SUM", "claim_text": "T1", "reported_value": 100.0, "computed_value": 90.0, "tolerance": 0.0},
+            {"error_type": "CROSS_TABLE", "claim_text": "T2", "reported_value": 200.0, "computed_value": 180.0, "tolerance": 0.0},
+        ],
+    }
+    multi_pred = {
+        "verdict": "ERROR_FOUND",
+        "findings": [
+            {"error_type": "ARITHMETIC_SUM", "claim_text": "b", "reported_value": 200.0, "computed_value": 180.0, "tolerance": 0},
+            {"error_type": "ARITHMETIC_SUM", "claim_text": "a", "reported_value": 100.0, "computed_value": 90.0, "tolerance": 0},
+        ],
+    }
+    res_multi = score_audit_response("```json\n" + json.dumps(multi_pred) + "\n```", multi_gt, grounded=True)
+    assert res_multi["tp"] == 2 and res_multi["type_match"] == 0.5 and res_multi["f1"] == 1.0
+
+
+def test_parse_verdict_json_edge_cases():
+    bad_finding = {"error_type": "ARITHMETIC_SUM", "claim_text": "x", "reported_value": 1, "computed_value": 2, "tolerance": 0}
+    assert parse_verdict_json('```json\n{"verdict": "CLEAN", "findings": [' + json.dumps(bad_finding) + "]}\n```")[0] is None
+    assert parse_verdict_json('```json\n{"verdict": "ERROR_FOUND", "findings": []}\n```')[0] is None
+    assert parse_verdict_json('```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "ARITHMETIC_SUM", "claim_text": "x", "reported_value": NaN, "computed_value": 2, "tolerance": 0}]}\n```')[0] is None
+    assert parse_verdict_json('```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "ARITHMETIC_SUM", "claim_text": "x", "reported_value": Infinity, "computed_value": 2, "tolerance": 0}]}\n```')[0] is None
+    assert parse_verdict_json('```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "ARITHMETIC_SUM", "claim_text": "x", "reported_value": true, "computed_value": 2, "tolerance": 0}]}\n```')[0] is None
+    assert parse_verdict_json('```json\n{"verdict": "ERROR_FOUND", "findings": [{"error_type": "ARITHMETIC_SUM", "claim_text": "x", "reported_value": 1, "computed_value": 2, "tolerance": -0.1}]}\n```')[0] is None
+    unclosed = '<think>unfinished reasoning...\n```json\n{"verdict": "CLEAN", "findings": []}\n```'
+    assert parse_verdict_json(unclosed)[0] == {"verdict": "CLEAN", "findings": []}
+
+
+def test_build_sec_ulp_trap_accepts_two_addends():
+    rec = {
+        "doc_id": "sec_two",
+        "source": "sec_edgar",
+        "split": "test",
+        "headers": [["Item", "2024"]],
+        "rows": [["Segment A", "14.2"], ["Segment B", "15.3"], ["Total", "29.5"]],
+        "footnotes": [],
+    }
+    trap = _build_sec_ulp_trap(rec, random.Random(0))
+    assert trap is not None and trap["has_ulp_rounding_trap"]
+    assert ROUNDING_NOTE in trap["footnotes"]
+    assert trap["rows"][2][1] in ("29.6", "29.4")
+    assert audit_sec_statement_totals(trap["rows"])["passed"]
+
+
+def test_perturb_pmc_stat_consistency_skips_posthoc_and_exact():
+    posthoc = {"results_prose": "Tukey post-hoc test showed t(48) = 2.80, p = 0.007."}
+    exact = {"results_prose": "Wilcoxon signed-rank test gave z = 2.80, p = 0.005."}
+    assert perturb_stat(posthoc, random.Random(0)) is None
+    assert perturb_stat(exact, random.Random(0)) is None
+
+
+def test_prompt_wrappers_and_narrative_markers_across_all_variants():
+    sec_rec = _sec_record(0, random.Random(4))
+    pmc_rec = {
+        "source": "pmc_oa",
+        "title": "Trial A",
+        "journal_title": "BMJ",
+        "pub_year": 2025,
+        "results_prose": "Primary endpoint p = 0.02.",
+        "tables": [{"label": "Table 1", "caption": "Baseline", "headers": [["Var", "Arm A (N=100)"]], "rows": [["Events", "10 (10.0%)"]], "footnotes": ["All randomized."]}],
+    }
+    for wrapper in WRAPPERS:
+        assert "Company 0" in render_document(sec_rec, wrapper, narrative_addon="Note")
+        assert "Trial A" in render_document(pmc_rec, wrapper, narrative_addon="Note")
+
+    items = []
+    for seed in range(25):
+        rng = random.Random(seed)
+        for fn in (perturb_sec_unit, perturb_sec_pct, perturb_sec_xref):
+            res = fn(sec_rec, rng)
+            assert res is not None
+            _, narrative, findings = res
+            items.append({
+                "source": "sec_edgar",
+                "document_text": narrative,
+                "ground_truth": {"verdict": "ERROR_FOUND", "findings": findings},
+            })
+    bal = sec_label_balance(items)
+    assert bal["ERROR_FOUND"]["narrative_rate"] == 1.0
+
+
+def test_pmc_organic_miner_rules_1_and_2():
+    row_pct_hdrs = [["Characteristic", "Drug (N=100)", "Placebo (N=100)"]]
+    row_pct_rows = [["Male", "30 (60.0%)", "20 (40.0%)"], ["Female", "70 (46.7%)", "80 (53.3%)"]]
+    assert is_row_percentage_table(row_pct_hdrs, row_pct_rows)
+    col_pct_rows = [["Male", "60 (60.0%)", "40 (40.0%)"], ["Female", "40 (40.0%)", "60 (60.0%)"]]
+    assert not is_row_percentage_table(row_pct_hdrs, col_pct_rows)
+
+    bad_sum_tbl = {"caption": "Counts", "footnotes": [], "headers": [["Arm", "N"]], "rows": [["A", "10"], ["B", "20"], ["C", "30"], ["Total", "75"]]}
+    findings = _mine_rule1_total_sums(bad_sum_tbl, 0)
+    assert len(findings) == 1 and findings[0]["reported_value"] == 75.0 and findings[0]["computed_value"] == 60.0
+    missing_tbl = {**bad_sum_tbl, "caption": "Complete-case counts excluding missing data"}
+    assert _mine_rule1_total_sums(missing_tbl, 0) == []
 
 
 if __name__ == "__main__":

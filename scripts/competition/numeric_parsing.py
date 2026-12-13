@@ -33,9 +33,7 @@ def is_nontrivial_number(val: Decimal) -> bool:
     abs_val = abs(val)
     if abs_val in TRIVIAL_NUMBERS:
         return False
-    if val == val.to_integral_value() and _YEAR_MIN <= abs_val <= _YEAR_MAX:
-        return False
-    return True
+    return not (val == val.to_integral_value() and _YEAR_MIN <= abs_val <= _YEAR_MAX)
 
 
 def count_decimal_places(num_str: str) -> int:

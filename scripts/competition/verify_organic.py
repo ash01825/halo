@@ -194,7 +194,7 @@ def audit_organic_candidates(
     workers: int = 12,
 ) -> dict[str, int]:
     """Cross-verify mined organic candidates and write verified JSONL + human QA markdown."""
-    candidates = [json.loads(l) for l in in_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+    candidates = [json.loads(line) for line in in_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
     s3_client = build_anonymous_s3_client(max_pool_connections=max(16, workers * 2))
 
     audited: list[dict[str, object]] = []

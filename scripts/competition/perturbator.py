@@ -22,6 +22,8 @@ from scripts.competition.numeric_parsing import (
 )
 from scripts.competition.pmc_organic_miner import (
     CONTINUOUS_CUE_RE,
+    EXACT_PERM_RE,
+    POSTHOC_RE,
     STAT_PATTERNS,
     check_p_contradiction,
     compute_stat_p_interval,
@@ -91,32 +93,61 @@ def _transpose_or_offset_decimal(val: Decimal, dp: int, rng: random.Random) -> D
     return (abs_val + direction * delta) * sign
 
 
-def _sec_unit_note(label: str, col_hdr: str, cell: str, scale: str) -> str:
-    return f"In the accompanying summary note ({scale}), {label} for {col_hdr} is cited as {cell} ({scale})."
-
-
-def _sec_mdna_note(label: str, raw_from: str, hdr_from: str, raw_to: str, hdr_to: str, pct: float) -> str:
-    return (
-        f"Management Discussion: {label} changed from {raw_from} ({hdr_from}) to {raw_to} ({hdr_to}), "
-        f"representing a {pct:+.1f}% change."
+def _sec_unit_note(label: str, col_hdr: str, cell: str, scale: str, rng: random.Random | None = None) -> str:
+    variants = (
+        f"In the accompanying summary note ({scale}), {label} for {col_hdr} is cited as {cell} ({scale}).",
+        f"Financial Statement Footnote ({scale}): {label} for {col_hdr} totaled {cell} ({scale}).",
+        f"Per management's supplemental disclosure ({scale}), {label} in {col_hdr} stood at {cell} ({scale}).",
+        f"Note to Consolidated Statements ({scale}): {label} ({col_hdr}) is reported as {cell} ({scale}).",
+        f"Supplemental Highlights ({scale}): {label} for {col_hdr} was {cell} ({scale}).",
     )
+    return rng.choice(variants) if rng is not None else variants[0]
 
 
-def _sec_xref_note(label: str, col_hdr: str, cell: str, unit_scale: str) -> str:
+def _sec_mdna_note(
+    label: str,
+    raw_from: str,
+    hdr_from: str,
+    raw_to: str,
+    hdr_to: str,
+    pct: float,
+    rng: random.Random | None = None,
+) -> str:
+    variants = (
+        f"Management Discussion: {label} changed from {raw_from} ({hdr_from}) to {raw_to} ({hdr_to}), representing a {pct:+.1f}% change.",
+        f"MD&A Commentary: {label} moved from {raw_from} in {hdr_from} to {raw_to} in {hdr_to}, a {pct:+.1f}% shift.",
+        f"Operating Review: Between {hdr_from} and {hdr_to}, {label} shifted from {raw_from} to {raw_to} ({pct:+.1f}%).",
+        f"Period-over-Period Analysis: {label} went from {raw_from} ({hdr_from}) to {raw_to} ({hdr_to}), or {pct:+.1f}%.",
+        f"Results Overview: {label} was {raw_to} in {hdr_to} compared with {raw_from} in {hdr_from}, reflecting a {pct:+.1f}% change.",
+    )
+    return rng.choice(variants) if rng is not None else variants[0]
+
+
+def _sec_xref_note(
+    label: str, col_hdr: str, cell: str, unit_scale: str, rng: random.Random | None = None
+) -> str:
     scale_note = f" (amounts {unit_scale})" if unit_scale and unit_scale != "unspecified" else ""
-    return f"Segment Summary Cross-Reference: {label} for {col_hdr} was reported as {cell}{scale_note}."
+    variants = (
+        f"Segment Summary Cross-Reference: {label} for {col_hdr} was reported as {cell}{scale_note}.",
+        f"Consolidated Narrative Tie-Out: {label} for {col_hdr} amounted to {cell}{scale_note}.",
+        f"Supplemental Schedule Excerpt: {label} in {col_hdr} was disclosed as {cell}{scale_note}.",
+        f"Executive Summary Reference: {label} ({col_hdr}) is stated as {cell}{scale_note}.",
+        f"Business Overview Note: {label} for {col_hdr} stood at {cell}{scale_note}.",
+    )
+    return rng.choice(variants) if rng is not None else variants[0]
 
 
-def _sec_unit_row(rows: list[list[str]]) -> tuple[int, Decimal] | None:
-    """First non-per-share row whose first data cell is >= 50 in magnitude."""
+def _sec_unit_row(rows: list[list[str]], rng: random.Random) -> tuple[int, Decimal] | None:
+    """Random non-per-share row whose first data cell is >= 50 in magnitude."""
+    cands: list[tuple[int, Decimal]] = []
     for r_idx, row in enumerate(rows):
         label = row[0].strip()
         if not label or PER_SHARE_ROW_RE.search(label):
             continue
         parsed = parse_financial_number(row[1]) if len(row) > 1 else None
         if parsed is not None and abs(parsed[0]) >= 50:
-            return r_idx, parsed[0]
-    return None
+            cands.append((r_idx, parsed[0]))
+    return rng.choice(cands) if cands else None
 
 
 def _sec_pct_candidates(rows: list[list[str]]) -> list[tuple[int, Decimal, Decimal, str, str]]:
@@ -133,15 +164,16 @@ def _sec_pct_candidates(rows: list[list[str]]) -> list[tuple[int, Decimal, Decim
     return cands
 
 
-def _sec_xref_candidates(rows: list[list[str]]) -> list[tuple[int, Decimal, int, str]]:
-    cands = []
+def _sec_xref_candidates(rows: list[list[str]]) -> list[tuple[int, int, Decimal, int, str]]:
+    cands: list[tuple[int, int, Decimal, int, str]] = []
     for r_idx, row in enumerate(rows):
         label = row[0].strip()
         if not label or PER_SHARE_ROW_RE.search(label):
             continue
-        parsed = parse_financial_number(row[1]) if len(row) > 1 else None
-        if parsed is not None and abs(parsed[0]) >= 25:
-            cands.append((r_idx, parsed[0], parsed[1], row[1].strip()))
+        for col_idx in range(1, len(row)):
+            parsed = parse_financial_number(row[col_idx])
+            if parsed is not None and abs(parsed[0]) >= 25:
+                cands.append((r_idx, col_idx, parsed[0], parsed[1], row[col_idx].strip()))
     return cands
 
 
@@ -237,7 +269,7 @@ def _perturb_sec_unit_scale(rec: dict[str, object], rng: random.Random) -> tuple
     unit_scale = str(rec.get("unit_scale") or "")
     if not rows or unit_scale not in ("in millions", "in thousands"):
         return None
-    unit_row = _sec_unit_row(rows)
+    unit_row = _sec_unit_row(rows, rng)
     if unit_row is None:
         return None
     r_idx, val = unit_row
@@ -245,7 +277,7 @@ def _perturb_sec_unit_scale(rec: dict[str, object], rng: random.Random) -> tuple
     col_hdr = join_col_header(headers, 1) or "Col 2"
     true_dollars = val * (Decimal("1000000") if unit_scale == "in millions" else Decimal("1000"))
     claimed_dollars = val * (Decimal("1000") if wrong_scale == "in thousands" else Decimal("1000000"))
-    narrative = _sec_unit_note(rows[r_idx][0].strip(), col_hdr, rows[r_idx][1].strip(), wrong_scale)
+    narrative = _sec_unit_note(rows[r_idx][0].strip(), col_hdr, rows[r_idx][1].strip(), wrong_scale, rng)
     return copy.deepcopy(rec), narrative, [
         {
             "error_type": "UNIT_OR_SIGN",
@@ -278,7 +310,7 @@ def _perturb_sec_percentage(rec: dict[str, object], rng: random.Random) -> tuple
     bad_pct = round(true_pct + rng.choice([-1, 1]) * shift, 1)
     h1 = join_col_header(headers, 1) or "Col 2"
     h2 = join_col_header(headers, 2) or "Col 3"
-    narrative = _sec_mdna_note(rows[r_idx][0].strip(), raw2, h2, raw1, h1, bad_pct)
+    narrative = _sec_mdna_note(rows[r_idx][0].strip(), raw2, h2, raw1, h1, bad_pct, rng)
     return copy.deepcopy(rec), narrative, [
         {
             "error_type": "PERCENTAGE_OR_RATIO",
@@ -296,11 +328,11 @@ def _perturb_sec_cross_table(rec: dict[str, object], rng: random.Random) -> tupl
     cands = _sec_xref_candidates(rows)
     if not cands:
         return None
-    r_idx, true_val, dp, orig_cell = rng.choice(cands)
+    r_idx, col_idx, true_val, dp, orig_cell = rng.choice(cands)
     bad_val = _transpose_or_offset_decimal(true_val, dp, rng)
     bad_cell = format_like_original(orig_cell, bad_val)
-    h1 = join_col_header(rec["headers"], 1) or "Col 2"
-    narrative = _sec_xref_note(rows[r_idx][0].strip(), h1, bad_cell, str(rec.get("unit_scale") or "").strip())
+    h_col = join_col_header(rec["headers"], col_idx) or f"Col {col_idx + 1}"
+    narrative = _sec_xref_note(rows[r_idx][0].strip(), h_col, bad_cell, str(rec.get("unit_scale") or "").strip(), rng)
     return copy.deepcopy(rec), narrative, [
         {
             "error_type": "CROSS_TABLE",
@@ -320,11 +352,13 @@ def _true_sec_narrative(rec: dict[str, object], kind: str, rng: random.Random) -
         return None
     if kind == "summary_note":
         unit_scale = str(rec.get("unit_scale") or "")
-        unit_row = _sec_unit_row(rows) if unit_scale in ("in millions", "in thousands") else None
+        unit_row = _sec_unit_row(rows, rng) if unit_scale in ("in millions", "in thousands") else None
         if unit_row is None:
             return None
         r_idx, _ = unit_row
-        return _sec_unit_note(rows[r_idx][0].strip(), join_col_header(headers, 1) or "Col 2", rows[r_idx][1].strip(), unit_scale)
+        return _sec_unit_note(
+            rows[r_idx][0].strip(), join_col_header(headers, 1) or "Col 2", rows[r_idx][1].strip(), unit_scale, rng
+        )
     if kind == "mdna":
         cands = _sec_pct_candidates(rows)
         if not cands:
@@ -332,13 +366,20 @@ def _true_sec_narrative(rec: dict[str, object], kind: str, rng: random.Random) -
         r_idx, v1, v2, raw1, raw2 = rng.choice(cands)
         true_pct = round(float(((v1 - v2) / abs(v2)) * Decimal("100")), 1)
         return _sec_mdna_note(
-            rows[r_idx][0].strip(), raw2, join_col_header(headers, 2) or "Col 3", raw1, join_col_header(headers, 1) or "Col 2", true_pct
+            rows[r_idx][0].strip(),
+            raw2,
+            join_col_header(headers, 2) or "Col 3",
+            raw1,
+            join_col_header(headers, 1) or "Col 2",
+            true_pct,
+            rng,
         )
     cands = _sec_xref_candidates(rows)
     if not cands:
         return None
-    r_idx, _, _, orig_cell = rng.choice(cands)
-    return _sec_xref_note(rows[r_idx][0].strip(), join_col_header(headers, 1) or "Col 2", orig_cell, str(rec.get("unit_scale") or "").strip())
+    r_idx, col_idx, _, _, orig_cell = rng.choice(cands)
+    h_col = join_col_header(headers, col_idx) or f"Col {col_idx + 1}"
+    return _sec_xref_note(rows[r_idx][0].strip(), h_col, orig_cell, str(rec.get("unit_scale") or "").strip(), rng)
 
 
 def _only_intended_findings(mut_rec: dict[str, object], intended_claim: str) -> bool:
@@ -470,8 +511,14 @@ def _perturb_pmc_stat_consistency(rec: dict[str, object], rng: random.Random) ->
     prose = str(rec.get("results_prose") or "")
     if not prose:
         return None
+    has_posthoc = bool(POSTHOC_RE.search(prose))
+    has_exact = bool(EXACT_PERM_RE.search(prose))
     candidates: list[tuple[str, re.Match[str], float, float, float]] = []
     for test_type, pattern in STAT_PATTERNS:
+        if test_type == "t" and has_posthoc:
+            continue
+        if test_type == "z" and has_exact:
+            continue
         for match in pattern.finditer(prose):
             gd = match.groupdict()
             df_vals = tuple(float(gd[k]) for k in ("df1", "df2") if gd.get(k) is not None)
@@ -568,7 +615,7 @@ def _build_sec_ulp_trap(rec: dict[str, object], rng: random.Random) -> dict[str,
     blocks = [
         b
         for b in audit_sec_statement_totals(rows)["verified_blocks"]
-        if len(b["addends"]) >= 3 and b["total_val"] == b["computed_sum"] and abs(b["total_val"]) >= 10
+        if len(b["addends"]) >= 2 and b["total_val"] == b["computed_sum"] and abs(b["total_val"]) >= 10
     ]
     if not blocks:
         return None
@@ -910,7 +957,23 @@ def build_audit_dataset(
     return summary
 
 
-_NARRATIVE_MARKERS = ("In the accompanying summary note", "Management Discussion:", "Segment Summary Cross-Reference:")
+_NARRATIVE_MARKERS = (
+    "In the accompanying summary note (",
+    "Financial Statement Footnote (",
+    "Per management's supplemental disclosure (",
+    "Note to Consolidated Statements (",
+    "Supplemental Highlights (",
+    "Management Discussion:",
+    "MD&A Commentary:",
+    "Operating Review:",
+    "Period-over-Period Analysis:",
+    "Results Overview:",
+    "Segment Summary Cross-Reference:",
+    "Consolidated Narrative Tie-Out:",
+    "Supplemental Schedule Excerpt:",
+    "Executive Summary Reference:",
+    "Business Overview Note:",
+)
 
 
 def sec_label_balance(items: list[dict[str, object]]) -> dict[str, dict[str, float]]:
