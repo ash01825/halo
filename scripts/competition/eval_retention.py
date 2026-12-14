@@ -4,10 +4,16 @@ import argparse
 import json
 import logging
 import re
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from openai import OpenAI
+
+if len(Path(__file__).resolve().parents) > 2:
+    _REPO_ROOT = str(Path(__file__).resolve().parents[2])
+    if _REPO_ROOT not in sys.path:
+        sys.path.insert(0, _REPO_ROOT)
 
 try:
     from datasets import load_dataset
@@ -228,6 +234,32 @@ def _load_split_rows(
     return list(ds)
 
 
+def grade_gsm8k_response(response: str, gold_answer: str) -> tuple[bool, str | None, str | None]:
+    """Grade one GSM8K response against ``gold_answer``; return (is_correct, pred_num, gold_num)."""
+    cleaned = _strip_think(response or "")
+    pred = _extract_gsm8k_number(cleaned)
+    gold = _extract_gsm8k_number(str(gold_answer or ""))
+    return _numbers_equal(pred, gold), pred, gold
+
+
+def grade_ifeval_response(
+    response: str,
+    instruction_id_list: list[str],
+    kwargs_list: list[dict[str, object]],
+) -> tuple[bool, int, int, list[str]]:
+    """Grade one IFEval response; return (all_passed, n_passed, n_total, failed_instruction_ids)."""
+    cleaned = _strip_think(response or "")
+    failed: list[str] = []
+    passed = 0
+    for iid, kw in zip(instruction_id_list, kwargs_list, strict=True):
+        if check_ifeval_constraint(cleaned, iid, kw):
+            passed += 1
+        else:
+            failed.append(str(iid))
+    total = len(instruction_id_list)
+    return (passed == total and total > 0), passed, total, failed
+
+
 def eval_gsm8k(
     client: OpenAI,
     model: str,
@@ -243,6 +275,7 @@ def eval_gsm8k(
     correct = 0
     api_errors = 0
     truncated_count = 0
+    failures: list[dict[str, object]] = []
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
         futs = {
             pool.submit(
@@ -253,27 +286,41 @@ def eval_gsm8k(
                 seed,
                 max_tokens,
                 enable_thinking,
-            ): r
-            for r in rows
+            ): (idx, r)
+            for idx, r in enumerate(rows)
         }
         for fut in as_completed(futs):
-            row = futs[fut]
+            idx, row = futs[fut]
             resp, fr = fut.result()
-            if resp is None:
+            api_error = resp is None
+            if api_error:
                 api_errors += 1
                 resp = ""
             if fr == "length":
                 truncated_count += 1
-            pred = _extract_gsm8k_number(resp)
-            gold = _extract_gsm8k_number(str(row["answer"]))
-            if _numbers_equal(pred, gold):
+            is_correct, pred, gold = grade_gsm8k_response(resp, str(row["answer"]))
+            if is_correct:
                 correct += 1
+            else:
+                failures.append(
+                    {
+                        "index": idx,
+                        "question_head": str(row["question"])[:160],
+                        "gold": gold,
+                        "pred": pred,
+                        "finish_reason": fr,
+                        "api_error": api_error,
+                        "response_tail": resp[-240:],
+                    }
+                )
+    failures.sort(key=lambda item: int(item["index"]))
     return {
         "count": len(rows),
         "correct": correct,
         "accuracy": round(correct / max(1, len(rows)), 4),
         "api_errors": api_errors,
         "truncated_count": truncated_count,
+        "failures": failures,
     }
 
 
@@ -294,33 +341,47 @@ def eval_ifeval(
     inst_total = 0
     api_errors = 0
     truncated_count = 0
+    failures: list[dict[str, object]] = []
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
         futs = {
-            pool.submit(_query_completion, client, model, str(r["prompt"]), seed, max_tokens, enable_thinking): r
-            for r in rows
+            pool.submit(_query_completion, client, model, str(r["prompt"]), seed, max_tokens, enable_thinking): (idx, r)
+            for idx, r in enumerate(rows)
         }
         for fut in as_completed(futs):
-            row = futs[fut]
+            idx, row = futs[fut]
             resp, fr = fut.result()
-            if resp is None:
+            api_error = resp is None
+            if api_error:
                 api_errors += 1
                 resp = ""
             if fr == "length":
                 truncated_count += 1
-            results = [
-                check_ifeval_constraint(resp, iid, kw)
-                for iid, kw in zip(row["instruction_id_list"], row["kwargs"], strict=True)
-            ]
-            inst_total += len(results)
-            inst_pass += sum(1 for ok in results if ok)
-            if all(results):
+            all_passed, n_passed, n_total, failed_ids = grade_ifeval_response(
+                resp, list(row["instruction_id_list"]), list(row["kwargs"])
+            )
+            inst_total += n_total
+            inst_pass += n_passed
+            if all_passed:
                 prompt_pass += 1
+            else:
+                failures.append(
+                    {
+                        "index": idx,
+                        "prompt_head": str(row["prompt"])[:160],
+                        "failed_instructions": failed_ids,
+                        "finish_reason": fr,
+                        "api_error": api_error,
+                        "response_head": resp[:240],
+                    }
+                )
+    failures.sort(key=lambda item: int(item["index"]))
     return {
         "count": len(rows),
         "prompt_strict_acc": round(prompt_pass / max(1, len(rows)), 4),
         "instruction_strict_acc": round(inst_pass / max(1, inst_total), 4),
         "api_errors": api_errors,
         "truncated_count": truncated_count,
+        "failures": failures,
     }
 
 

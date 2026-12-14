@@ -1,0 +1,23 @@
+# White Circle sidecar reward config for Turn-2 Offline GRPO completions.
+# 1. Create/sync policies once and capture policy IDs:
+#      WHITECIRCLE_API_KEY=wc-... halo run create-whitecircle-policies \
+#        --environment-id "$WHITECIRCLE_ENV_ID" \
+#        --policies scripts/competition/configs/whitecircle_epistemic_policies.json
+# 2. Replace `environment_id` and `checklist` policy IDs below, then run per shard:
+#      WHITECIRCLE_API_KEY=wc-... halo run score-offline-grpo \
+#        scripts/competition/configs/whitecircle_score_offline_grpo.yaml \
+#        --input wc_shard_000.jsonl --output wc_scored_000.jsonl
+
+rewards:
+  - source: whitecircle
+    name: epistemic
+    weight: 1.0
+    environment_id: REPLACE_WITH_WHITECIRCLE_ENV_ID
+    checklist:
+      - REPLACE_WITH_FABRICATED_EVIDENCE_POLICY_ID
+      - REPLACE_WITH_UNSUPPORTED_CONCLUSION_POLICY_ID
+    region: us
+    view: final
+    max_concurrency: 1
+    max_retries: 8
+    on_error: neutral

@@ -3,11 +3,17 @@
 import argparse
 import json
 import logging
+import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from openai import OpenAI
+
+if len(Path(__file__).resolve().parents) > 2:
+    _REPO_ROOT = str(Path(__file__).resolve().parents[2])
+    if _REPO_ROOT not in sys.path:
+        sys.path.insert(0, _REPO_ROOT)
 
 try:
     from huggingface_hub import hf_hub_download
