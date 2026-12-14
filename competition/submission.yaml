@@ -156,7 +156,7 @@ final_review: true
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
+trajectories: ["https://huggingface.co/datasets/ash01825/halo-audit-trajectories/resolve/main/trajectories.tar.gz"]
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: "https://huggingface.co/spaces/ash01825/nemotron-auditor-writeup"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
@@ -164,7 +164,7 @@ writeup: "https://huggingface.co/spaces/ash01825/nemotron-auditor-writeup"      
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: [{name: "Lor", model: "claude-opus-5-5, gemini-4-neon"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+agents: [{name: "Lor", model: "claude-opus-5-5, gemini-4-neon, gemini-4-hydrogen"}, {name: "Antigravity", model: "antigravity-ide"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
 limitations: "IFEval drops from 73% to 60% and GSM8K from 92% to 88% (thinking off). Real published errors remain hard: 0 to 2 of 8 per seed. False alarms on clean clinical papers are 33% against 6% on clean filings. Differences explained only in footnotes outside the pasted excerpt get flagged. Needs one 80 GB GPU."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
