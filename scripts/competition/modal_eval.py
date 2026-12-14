@@ -185,6 +185,7 @@ def run_modal_eval(
     seed: int,
     dataset_filename: str = "audit_test.jsonl",
     tag: str = "",
+    enable_thinking: bool = False,
 ) -> dict[str, object]:
     """Boot vLLM on 1x H200 and run parity_smoke or full_eval."""
     if Path(dataset_filename).name != dataset_filename:
@@ -192,6 +193,7 @@ def run_modal_eval(
     safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", tag).strip("_")
     tag_suffix = f"_{safe_tag}" if safe_tag else ""
     audit_dataset_path = str(Path("/mnt/halo/evals") / dataset_filename)
+    think_flag = ["--enable-thinking"] if enable_thinking else []
 
     volume.reload()
 
@@ -319,6 +321,7 @@ def run_modal_eval(
                     "16384",
                     "--out-json",
                     str(smoke_json),
+                    *think_flag,
                 ],
                 cwd="/opt/halo_eval",
                 env=eval_env,
@@ -353,6 +356,7 @@ def run_modal_eval(
                     "16384",
                     "--out-json",
                     str(audit_json),
+                    *think_flag,
                 ],
                 cwd="/opt/halo_eval",
                 env=eval_env,
@@ -381,6 +385,7 @@ def run_modal_eval(
                     "/mnt/halo/evals/ifeval_train200.jsonl",
                     "--out-json",
                     str(retention_json),
+                    *think_flag,
                 ],
                 cwd="/opt/halo_eval",
                 env=eval_env,
@@ -424,6 +429,7 @@ def main(
     tag: str = "",
     seed: int = 42,
     out_dir: str = "",
+    enable_thinking: bool = False,
 ) -> None:
     """Launch Modal parity smoke check or full Gate 1/2/3 eval."""
     if mode not in {"parity_smoke", "full_eval"}:
@@ -444,6 +450,7 @@ def main(
         seed=seed,
         dataset_filename=dataset_filename,
         tag=tag,
+        enable_thinking=enable_thinking,
     ).get()
 
     vol_file = str(res["volume_result_file"])

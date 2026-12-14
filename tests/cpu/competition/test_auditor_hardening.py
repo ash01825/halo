@@ -510,7 +510,7 @@ def scripted_server():
             msgs = body["messages"]
             doc = msgs[1]["content"].split("DOC_", 1)[1][0]
             last = msgs[-1]
-            if body.get("tool_choice") == "none":
+            if "tools" not in body:
                 stage = "final"
             elif last["role"] == "user" and TURN2_INSTRUCTION in last["content"]:
                 stage = "turn2"
@@ -549,9 +549,10 @@ def test_the_evaluator_handles_turn2_calls_bad_args_and_scores_fp_apart_from_inv
     payload = run_eval(base_url, "m", str(data), concurrency=1, out_json=tmp_path / "out.json")
     rows = {r["id"]: r for r in payload["items"]}
 
-    final_calls = [r for r in requests if r.get("tool_choice") == "none"]
+    final_calls = [r for r in requests if "tools" not in r]
     assert rows["E"]["turn2_extra_call"] and rows["E"]["format_valid"] and rows["E"]["tp"] == 1
-    assert len(final_calls) == 2 and final_calls[0]["tools"][0]["function"]["name"] == "run_python"
+    assert len(final_calls) == 2 and all("tool_choice" not in r for r in final_calls)
+    assert all(r.get("chat_template_kwargs", {}).get("enable_thinking") is False for r in requests)
     assert all(r["messages"][-1]["role"] == "user" and TURN2_INSTRUCTION in r["messages"][-1]["content"] for r in final_calls)
     assert rows["A"]["turn2_extra_call"] and rows["A"]["format_valid"] and rows["A"]["tp"] == 1
     assert rows["B"]["retried"] and rows["B"]["format_valid"] and rows["B"]["code"] == _OK_CODE

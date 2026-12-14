@@ -61,17 +61,21 @@ def _chat(
     stage: str,
     log: list[dict[str, object]],
     tool_choice: str = "auto",
+    enable_thinking: bool = False,
 ) -> object:
-    """One chat completion with the run_python tool declared; records the raw turn in ``log``."""
-    resp = client.chat.completions.create(
-        model=model,
-        messages=messages,
-        tools=[RUN_PYTHON_TOOL],
-        tool_choice=tool_choice,
-        temperature=0.0,
-        max_tokens=max_tokens,
-        seed=seed,
-    )
+    """One chat completion; omits tools when ``tool_choice=='none'`` so vLLM won't return empty final content."""
+    kwargs: dict[str, object] = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+        "seed": seed,
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": enable_thinking}},
+    }
+    if tool_choice != "none":
+        kwargs["tools"] = [RUN_PYTHON_TOOL]
+        kwargs["tool_choice"] = tool_choice
+    resp = client.chat.completions.create(**kwargs)
     msg = resp.choices[0].message
     log.append(
         {
@@ -109,6 +113,7 @@ def _evaluate_single_item(
     seed: int,
     max_tokens: int,
     turn2_max_tokens: int,
+    enable_thinking: bool = False,
 ) -> dict[str, object]:
     """Turn 1 (+1 bounded retry on a failed run) -> sandbox -> Turn 2 (+1 executed extra call, then tool_choice=none)."""
     doc_text = str(item["document_text"])
@@ -122,7 +127,7 @@ def _evaluate_single_item(
     api_error: str | None = None
 
     try:
-        msg1 = _chat(client, model, messages, max_tokens, seed, "turn1", log)
+        msg1 = _chat(client, model, messages, max_tokens, seed, "turn1", log, enable_thinking=enable_thinking)
         code, tool_res, native = _run_tool_turn(messages, msg1)
         if tool_res is None:
             # No tool attempt: the model answered directly in Turn 1.
@@ -132,7 +137,9 @@ def _evaluate_single_item(
             if exec_res.get("exit_code") != 0:
                 retried = True
                 append_retry_instruction(messages, native)
-                msg1b = _chat(client, model, messages, turn2_max_tokens, seed, "turn1b", log)
+                msg1b = _chat(
+                    client, model, messages, turn2_max_tokens, seed, "turn1b", log, enable_thinking=enable_thinking
+                )
                 code_b, res_b, native_b = _run_tool_turn(messages, msg1b)
                 if res_b is not None:
                     if code_b is not None:
@@ -140,7 +147,9 @@ def _evaluate_single_item(
                 elif log[-1]["content"].strip():
                     messages.append(assistant_message(log[-1]["content"]))
             append_turn2_instruction(messages)
-            msg2 = _chat(client, model, messages, turn2_max_tokens, seed, "turn2", log)
+            msg2 = _chat(
+                client, model, messages, turn2_max_tokens, seed, "turn2", log, enable_thinking=enable_thinking
+            )
             code2, res2, native2 = _run_tool_turn(messages, msg2, native_only=True)
             turn2_text = log[-1]["content"]
             if res2 is not None:
@@ -152,7 +161,17 @@ def _evaluate_single_item(
                 ):
                     code, exec_res, native = code2, res2, native2
                 append_turn2_instruction(messages)
-                _chat(client, model, messages, turn2_max_tokens, seed, "turn2_final", log, tool_choice="none")
+                _chat(
+                    client,
+                    model,
+                    messages,
+                    turn2_max_tokens,
+                    seed,
+                    "turn2_final",
+                    log,
+                    tool_choice="none",
+                    enable_thinking=enable_thinking,
+                )
                 # Keep a verdict the Turn-2 reply already gave beside its extra call if the final answer has none.
                 if parse_verdict_json(log[-1]["content"])[0] is not None or parse_verdict_json(turn2_text)[0] is None:
                     turn2_text = log[-1]["content"]
@@ -275,6 +294,7 @@ def run_eval(
     max_tokens: int = 16384,
     turn2_max_tokens: int = 16384,
     out_json: Path | None = None,
+    enable_thinking: bool = False,
 ) -> dict[str, object]:
     """Run full 2-turn TIR evaluation against an OpenAI-compatible vLLM endpoint."""
     items = load_eval_items(dataset)
@@ -284,13 +304,23 @@ def run_eval(
     client = OpenAI(base_url=base_url, api_key="EMPTY")
     results: list[dict[str, object]] = []
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        futures = [pool.submit(_evaluate_single_item, client, model, item, seed, max_tokens, turn2_max_tokens) for item in items]
+        futures = [
+            pool.submit(_evaluate_single_item, client, model, item, seed, max_tokens, turn2_max_tokens, enable_thinking)
+            for item in items
+        ]
         for fut in as_completed(futures):
             results.append(fut.result())
 
     results.sort(key=lambda r: str(r["id"]))
     summary = summarize_results(results)
-    payload = {"model": model, "dataset": dataset, "seed": seed, "summary": summary, "items": results}
+    payload = {
+        "model": model,
+        "dataset": dataset,
+        "seed": seed,
+        "enable_thinking": enable_thinking,
+        "summary": summary,
+        "items": results,
+    }
     if out_json is not None:
         out_json.parent.mkdir(parents=True, exist_ok=True)
         out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -309,6 +339,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-tokens", type=int, default=16384, help="Turn-1 generation budget.")
     parser.add_argument("--turn2-max-tokens", type=int, default=16384, help="Budget for the retry and Turn-2 calls.")
     parser.add_argument("--out-json", type=Path, default=None)
+    parser.add_argument("--enable-thinking", action="store_true", help="Pass enable_thinking=True instead of False.")
     return parser.parse_args()
 
 
@@ -326,6 +357,7 @@ def main() -> None:
         max_tokens=args.max_tokens,
         turn2_max_tokens=args.turn2_max_tokens,
         out_json=args.out_json,
+        enable_thinking=args.enable_thinking,
     )
     logger.info("Audit eval summary: %s", json.dumps(payload["summary"], indent=2))
 

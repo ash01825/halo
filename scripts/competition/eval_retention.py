@@ -194,6 +194,7 @@ def _query_completion(
     prompt: str,
     seed: int,
     max_tokens: int = 16384,
+    enable_thinking: bool = False,
 ) -> tuple[str | None, str]:
     try:
         resp = client.chat.completions.create(
@@ -202,6 +203,7 @@ def _query_completion(
             temperature=0.0,
             max_tokens=max_tokens,
             seed=seed,
+            extra_body={"chat_template_kwargs": {"enable_thinking": enable_thinking}},
         )
         choice = resp.choices[0]
         raw_content = getattr(choice.message, "content", None) or ""
@@ -234,6 +236,7 @@ def eval_gsm8k(
     concurrency: int = 8,
     max_tokens: int = 16384,
     jsonl_path: Path | None = None,
+    enable_thinking: bool = False,
 ) -> dict[str, object]:
     """Evaluate exact numeric accuracy on openai/gsm8k test split."""
     rows = _load_split_rows(jsonl_path, "openai/gsm8k", "main", "test", max_items)
@@ -242,7 +245,15 @@ def eval_gsm8k(
     truncated_count = 0
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
         futs = {
-            pool.submit(_query_completion, client, model, f"{r['question']}\nEnd your final answer with #### <number>.", seed, max_tokens): r
+            pool.submit(
+                _query_completion,
+                client,
+                model,
+                f"{r['question']}\nEnd your final answer with #### <number>.",
+                seed,
+                max_tokens,
+                enable_thinking,
+            ): r
             for r in rows
         }
         for fut in as_completed(futs):
@@ -274,6 +285,7 @@ def eval_ifeval(
     concurrency: int = 8,
     max_tokens: int = 16384,
     jsonl_path: Path | None = None,
+    enable_thinking: bool = False,
 ) -> dict[str, object]:
     """Evaluate strict prompt-level and instruction-level accuracy on google/IFEval."""
     rows = _load_split_rows(jsonl_path, "google/IFEval", None, "train", max_items)
@@ -283,7 +295,10 @@ def eval_ifeval(
     api_errors = 0
     truncated_count = 0
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-        futs = {pool.submit(_query_completion, client, model, str(r["prompt"]), seed, max_tokens): r for r in rows}
+        futs = {
+            pool.submit(_query_completion, client, model, str(r["prompt"]), seed, max_tokens, enable_thinking): r
+            for r in rows
+        }
         for fut in as_completed(futs):
             row = futs[fut]
             resp, fr = fut.result()
@@ -319,6 +334,7 @@ def run_retention_eval(
     gsm8k_jsonl: Path | None = None,
     ifeval_jsonl: Path | None = None,
     out_json: Path | None = None,
+    enable_thinking: bool = False,
 ) -> dict[str, object]:
     """Run GSM8K + IFEval strict retention benchmarks."""
     client = OpenAI(base_url=base_url, api_key="EMPTY")
@@ -330,6 +346,7 @@ def run_retention_eval(
         concurrency=concurrency,
         max_tokens=max_tokens,
         jsonl_path=gsm8k_jsonl,
+        enable_thinking=enable_thinking,
     )
     ifeval_res = eval_ifeval(
         client,
@@ -339,8 +356,9 @@ def run_retention_eval(
         concurrency=concurrency,
         max_tokens=max_tokens,
         jsonl_path=ifeval_jsonl,
+        enable_thinking=enable_thinking,
     )
-    payload = {"model": model, "seed": seed, "gsm8k": gsm8k_res, "ifeval": ifeval_res}
+    payload = {"model": model, "seed": seed, "enable_thinking": enable_thinking, "gsm8k": gsm8k_res, "ifeval": ifeval_res}
     if out_json is not None:
         out_json.parent.mkdir(parents=True, exist_ok=True)
         out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -359,6 +377,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gsm8k-jsonl", type=Path, default=None)
     parser.add_argument("--ifeval-jsonl", type=Path, default=None)
     parser.add_argument("--out-json", type=Path, default=None)
+    parser.add_argument("--enable-thinking", action="store_true", help="Pass enable_thinking=True instead of False.")
     return parser.parse_args()
 
 
@@ -376,6 +395,7 @@ def main() -> None:
         gsm8k_jsonl=args.gsm8k_jsonl,
         ifeval_jsonl=args.ifeval_jsonl,
         out_json=args.out_json,
+        enable_thinking=args.enable_thinking,
     )
     logger.info("Retention eval summary: %s", json.dumps(payload, indent=2))
 
