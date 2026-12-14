@@ -545,8 +545,11 @@ def prepare_and_verify_grpo(
         cwd="/workspace",
         check=True,
     )
+    pytest_targets = ["tests/cpu/competition"]
+    if Path("/workspace/tests/cpu/conventions").exists():
+        pytest_targets.append("tests/cpu/conventions")
     subprocess.run(
-        ["pytest", "-o", "addopts=-ra", "tests/cpu/competition", "tests/cpu/conventions"],
+        ["pytest", "-o", "addopts=-ra", *pytest_targets],
         cwd="/workspace",
         check=True,
     )
