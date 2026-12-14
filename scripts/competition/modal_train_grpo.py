@@ -758,6 +758,7 @@ def run_single_lr_sweep(
         wh.override("overwrite_output_dir", True),
         wh.override("learning_rate", float(lr)),
         wh.override("max_steps", 20),
+        wh.override("warmup_steps", 4),
         wh.override("eval_steps", 10),
         wh.override("save_strategy", "no"),
         wh.override("push_to_hub", False),
@@ -765,7 +766,7 @@ def run_single_lr_sweep(
     ]
     result = wh.grpo(
         wh.config_file(cfg_path),
-        mode="offline",
+        mode=wh.GrpoMode.OFFLINE,
         nproc=4,
         overrides=overrides,
     )
@@ -838,6 +839,7 @@ def run_stage2_grpo(
                 wh.override("overwrite_output_dir", True),
                 wh.override("learning_rate", float(lr)),
                 wh.override("max_steps", 20),
+                wh.override("warmup_steps", 4),
                 wh.override("eval_steps", 10),
                 wh.override("save_strategy", "no"),
                 wh.override("push_to_hub", False),
@@ -845,7 +847,7 @@ def run_stage2_grpo(
             ]
             result = wh.grpo(
                 wh.config_file(cfg_path),
-                mode="offline",
+                mode=wh.GrpoMode.OFFLINE,
                 nproc=4,
                 overrides=overrides,
             )
@@ -881,7 +883,7 @@ def run_stage2_grpo(
 
     result = wh.grpo(
         wh.config_file(cfg_path),
-        mode="offline",
+        mode=wh.GrpoMode.OFFLINE,
         nproc=4,
         overrides=overrides,
     )
