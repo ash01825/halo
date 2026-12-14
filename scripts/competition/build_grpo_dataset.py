@@ -64,7 +64,7 @@ def completion_content_hash(completion: list[dict[str, object]]) -> str:
 
 
 def export_whitecircle_shards(
-    turn2_jsonl: Path,
+    turn2_jsonl: Path | list[Path],
     out_dir: Path,
     *,
     shard_size: int = 350,
@@ -72,9 +72,11 @@ def export_whitecircle_shards(
     """Export deduplicated Turn-2 Offline GRPO rollouts into shards for ``halo run score-offline-grpo``."""
     if shard_size < 1:
         raise ValueError(f"shard_size must be >= 1, got {shard_size}")
+    paths = [turn2_jsonl] if isinstance(turn2_jsonl, Path) else list(turn2_jsonl)
     deduped: dict[str, dict[str, object]] = {}
-    for row in _read_jsonl(turn2_jsonl):
-        deduped[str(row["prompt_id"])] = row
+    for path in paths:
+        for row in _read_jsonl(path):
+            deduped[str(row["prompt_id"])] = row
     rows = list(deduped.values())
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("wc_shard_*.jsonl"):
@@ -535,7 +537,7 @@ def parse_args() -> argparse.Namespace:
     """Parse CLI arguments for building Halo Offline GRPO datasets and White Circle shards."""
     parser = argparse.ArgumentParser(description="Build Halo 1.3.1 Stage-2 Offline GRPO dataset.")
     parser.add_argument("--export-wc-shards-dir", type=Path, default=None)
-    parser.add_argument("--turn2-jsonl", type=Path, default=None)
+    parser.add_argument("--turn2-jsonl", nargs="+", type=Path, default=None)
     parser.add_argument("--shard-size", type=int, default=350)
     parser.add_argument("--rollout-jsonls", nargs="*", type=Path, default=[])
     parser.add_argument("--wc-sidecar-dir", type=Path, default=None)

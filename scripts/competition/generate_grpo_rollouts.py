@@ -636,6 +636,11 @@ def _seed_context_from_existing_turn1(item: dict[str, object], row: dict[str, ob
     return best_ctx
 
 
+def _shard_suffix(shard_idx: int, num_shards: int) -> str:
+    """Return filename suffix for sharded parallel rollouts (empty for single-worker runs)."""
+    return f"_shard{shard_idx:02d}of{num_shards:02d}" if num_shards > 1 else ""
+
+
 def generate_grpo_rollouts(
     *,
     base_url: str,
@@ -656,8 +661,12 @@ def generate_grpo_rollouts(
     pilot: int | None = None,
     gsm8k_local_jsonl: Path | None = None,
     ifeval_local_jsonl: Path | None = None,
+    num_shards: int = 1,
+    shard_idx: int = 0,
 ) -> dict[str, object]:
     """Generate Turn-1, Turn-2, and mixed-mode replay Offline GRPO rollout JSONLs."""
+    if num_shards < 1 or not (0 <= shard_idx < num_shards):
+        raise ValueError(f"Invalid shard spec: shard_idx={shard_idx}, num_shards={num_shards}")
     if pilot is not None:
         max_audit_prompts = pilot
         max_turn2_prompts = max(1, pilot // 2)
@@ -677,11 +686,18 @@ def generate_grpo_rollouts(
         tokenizer=tokenizer,
         seed=seed,
     )
+    shard_audit_items = [(idx, item) for idx, item in enumerate(selected_items) if idx % num_shards == shard_idx]
+    shard_max_turn2 = (
+        (max_turn2_prompts // num_shards) + (1 if shard_idx < (max_turn2_prompts % num_shards) else 0)
+        if num_shards > 1
+        else max_turn2_prompts
+    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    t1_path = out_dir / "turn1_rollouts.jsonl"
-    t2_path = out_dir / "turn2_rollouts.jsonl"
-    rp_path = out_dir / "replay_rollouts.jsonl"
+    suffix = _shard_suffix(shard_idx, num_shards)
+    t1_path = out_dir / f"turn1_rollouts{suffix}.jsonl"
+    t2_path = out_dir / f"turn2_rollouts{suffix}.jsonl"
+    rp_path = out_dir / f"replay_rollouts{suffix}.jsonl"
     if not resume:
         for p in (t1_path, t2_path, rp_path):
             if p.exists():
@@ -691,14 +707,14 @@ def generate_grpo_rollouts(
     existing_t2 = _load_existing_rows(t2_path) if resume else {}
     existing_rp = _load_existing_rows(rp_path) if resume else {}
 
-    client = OpenAI(base_url=base_url, api_key=os.environ.get("OPENAI_API_KEY") or "EMPTY")
+    client = OpenAI(base_url=base_url, api_key=os.environ.get("OPENAI_API_KEY") or "EMPTY", timeout=600.0, max_retries=4)
     write_lock = threading.Lock()
     agg_counts: Counter[str] = Counter()
     seed_contexts: list[dict[str, object]] = []
     t1_rows: list[dict[str, object]] = []
 
     pending_t1 = []
-    for idx, item in enumerate(selected_items):
+    for idx, item in shard_audit_items:
         pid = str(item["id"])
         if pid in existing_t1:
             row = existing_t1[pid]
@@ -709,6 +725,14 @@ def generate_grpo_rollouts(
         else:
             pending_t1.append((idx, item))
 
+    logger.info(
+        "Shard %d/%d starting Turn-1: %d pending (%d resumed) of %d shard audit prompts",
+        shard_idx,
+        num_shards,
+        len(pending_t1),
+        len(t1_rows),
+        len(shard_audit_items),
+    )
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
         futs = {
             pool.submit(
@@ -723,20 +747,22 @@ def generate_grpo_rollouts(
             ): item
             for idx, item in pending_t1
         }
-        for fut in as_completed(futs):
+        for done_i, fut in enumerate(as_completed(futs), start=1):
             row, seed_ctx, counts = fut.result()
             _append_jsonl_threadsafe(t1_path, row, write_lock)
             t1_rows.append(row)
             agg_counts.update(counts)
             if seed_ctx is not None:
                 seed_contexts.append(seed_ctx)
+            if done_i % 25 == 0 or done_i == len(pending_t1):
+                logger.info("Shard %d/%d Turn-1 progress: %d/%d", shard_idx, num_shards, done_i, len(pending_t1))
 
     t2_seeds, dropped_t2_len = _select_turn2_seeds(
         seed_contexts,
-        max_turn2_prompts=max_turn2_prompts,
+        max_turn2_prompts=shard_max_turn2,
         tokenizer=tokenizer,
         max_prompt_tokens=max_prompt_tokens,
-        seed=seed,
+        seed=seed + shard_idx,
     )
     t2_rows: list[dict[str, object]] = []
     pending_t2 = []
@@ -747,6 +773,15 @@ def generate_grpo_rollouts(
         else:
             pending_t2.append((idx, ctx))
 
+    logger.info(
+        "Shard %d/%d starting Turn-2: %d pending (%d resumed) of %d selected Turn-2 seeds (dropped_len=%d)",
+        shard_idx,
+        num_shards,
+        len(pending_t2),
+        len(t2_rows),
+        len(t2_seeds),
+        dropped_t2_len,
+    )
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
         futs = {
             pool.submit(
@@ -757,15 +792,17 @@ def generate_grpo_rollouts(
                 group_size=group_size,
                 temperature=temperature,
                 max_tokens=max_completion_tokens,
-                seed=seed + 10000 + idx,
+                seed=seed + 10000 + shard_idx * 1000 + idx,
             ): ctx
             for idx, ctx in pending_t2
         }
-        for fut in as_completed(futs):
+        for done_i, fut in enumerate(as_completed(futs), start=1):
             row, counts = fut.result()
             _append_jsonl_threadsafe(t2_path, row, write_lock)
             t2_rows.append(row)
             agg_counts.update(counts)
+            if done_i % 25 == 0 or done_i == len(pending_t2):
+                logger.info("Shard %d/%d Turn-2 progress: %d/%d", shard_idx, num_shards, done_i, len(pending_t2))
 
     replay_specs = load_replay_prompts(
         max_replay_prompts,
@@ -775,15 +812,25 @@ def generate_grpo_rollouts(
         tokenizer=tokenizer,
         max_prompt_tokens=max_prompt_tokens,
     )
+    # Pair-strided sharding keeps think=True and think=False 50/50 balanced across every worker.
+    shard_replay_specs = [(idx, spec) for idx, spec in enumerate(replay_specs) if (idx // 2) % num_shards == shard_idx]
     rp_rows: list[dict[str, object]] = []
     pending_rp = []
-    for idx, spec in enumerate(replay_specs):
+    for idx, spec in shard_replay_specs:
         pid = str(spec["prompt_id"])
         if pid in existing_rp:
             rp_rows.append(existing_rp[pid])
         else:
             pending_rp.append((idx, spec))
 
+    logger.info(
+        "Shard %d/%d starting Replay: %d pending (%d resumed) of %d shard replay prompts",
+        shard_idx,
+        num_shards,
+        len(pending_rp),
+        len(rp_rows),
+        len(shard_replay_specs),
+    )
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
         futs = {
             pool.submit(
@@ -798,11 +845,13 @@ def generate_grpo_rollouts(
             ): spec
             for idx, spec in pending_rp
         }
-        for fut in as_completed(futs):
+        for done_i, fut in enumerate(as_completed(futs), start=1):
             row, counts = fut.result()
             _append_jsonl_threadsafe(rp_path, row, write_lock)
             rp_rows.append(row)
             agg_counts.update(counts)
+            if done_i % 25 == 0 or done_i == len(pending_rp):
+                logger.info("Shard %d/%d Replay progress: %d/%d", shard_idx, num_shards, done_i, len(pending_rp))
 
     def _non_degen(rows: list[dict[str, object]]) -> int:
         return sum(1 for r in rows if len(r["rewards"]) >= 2 and max(r["rewards"]) != min(r["rewards"]))
@@ -811,6 +860,8 @@ def generate_grpo_rollouts(
     uniq_t1 = int(agg_counts.get("t1_unique_stdouts", 0))
     dedup_ratio = round(valid_t1 / max(1, uniq_t1), 3) if valid_t1 else 1.0
     summary = {
+        "shard_idx": shard_idx,
+        "num_shards": num_shards,
         "selection": sel_stats,
         "dropped_turn2_length": dropped_t2_len,
         "turn1_groups": len(t1_rows),
@@ -823,7 +874,7 @@ def generate_grpo_rollouts(
         "counts": dict(agg_counts),
         "files": {"turn1": str(t1_path), "turn2": str(t2_path), "replay": str(rp_path)},
     }
-    (out_dir / "rollout_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (out_dir / f"rollout_summary{suffix}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
 
@@ -848,6 +899,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pilot", type=int, default=None, help="Run a small N-prompt pilot before full rollouts.")
     parser.add_argument("--gsm8k-local-jsonl", type=Path, default=None)
     parser.add_argument("--ifeval-local-jsonl", type=Path, default=None)
+    parser.add_argument("--num-shards", type=int, default=1)
+    parser.add_argument("--shard-idx", type=int, default=0)
     return parser.parse_args()
 
 
@@ -874,6 +927,8 @@ def main() -> None:
         pilot=args.pilot,
         gsm8k_local_jsonl=args.gsm8k_local_jsonl,
         ifeval_local_jsonl=args.ifeval_local_jsonl,
+        num_shards=args.num_shards,
+        shard_idx=args.shard_idx,
     )
     logger.info("GRPO rollout summary: %s", json.dumps(summary, indent=2))
 

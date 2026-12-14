@@ -230,6 +230,44 @@ def stage_rollout_inputs(eval_dataset_repo: str = EVAL_DATASET_DEFAULT) -> dict[
     }
 
 
+def _discover_rollout_files(rdir: Path, prefix: str) -> list[Path]:
+    """Return sharded rollout JSONLs when present, otherwise the single-worker JSONL."""
+    sharded = sorted(rdir.glob(f"{prefix}_shard*.jsonl"))
+    if sharded:
+        return sharded
+    single = rdir / f"{prefix}.jsonl"
+    return [single] if single.exists() else []
+
+
+def _aggregate_shard_summaries(shard_results: list[dict[str, object]]) -> dict[str, object]:
+    """Combine per-shard rollout summaries into a single dataset-level health report."""
+    total_counts: dict[str, int] = {}
+    totals = {
+        "turn1_groups": 0,
+        "turn1_non_degenerate": 0,
+        "turn2_groups": 0,
+        "turn2_non_degenerate": 0,
+        "replay_groups": 0,
+        "replay_non_degenerate": 0,
+        "dropped_turn2_length": 0,
+    }
+    for res in shard_results:
+        summary = res.get("summary") if isinstance(res.get("summary"), dict) else {}
+        for k in totals:
+            totals[k] += int(summary.get(k, 0))
+        for ck, cv in (summary.get("counts") or {}).items():
+            total_counts[str(ck)] = total_counts.get(str(ck), 0) + int(cv)
+    valid_t1 = total_counts.get("t1_valid_grounded", 0)
+    uniq_t1 = total_counts.get("t1_unique_stdouts", 0)
+    return {
+        "num_shards": len(shard_results),
+        **totals,
+        "stdout_dedup_savings_ratio": round(valid_t1 / max(1, uniq_t1), 3) if valid_t1 else 1.0,
+        "counts": total_counts,
+        "shards": [res.get("summary", {}) for res in shard_results],
+    }
+
+
 @app.function(
     image=vllm_image,
     gpu="H200",
@@ -250,6 +288,8 @@ def run_rollout_generation(
     seed: int = 42,
     resume: bool = False,
     pilot: int | None = None,
+    num_shards: int = 1,
+    shard_idx: int = 0,
 ) -> dict[str, object]:
     """Serve Stage-1 checkpoint on 1x H200 vLLM and generate Factorized Offline GRPO rollouts."""
     volume.reload()
@@ -277,12 +317,13 @@ def run_rollout_generation(
         "--reasoning-parser",
         "nemotron_v3",
         "--max-model-len",
-        "65536",
+        "32768",
         "--gpu-memory-utilization",
         "0.88",
     ]
     os.environ["AUDIT_SANDBOX_PYTHON"] = "/opt/sandbox_venv/bin/python"
-    log_path = Path(out_dir) / "vllm_rollouts.log"
+    suffix = f"_shard{shard_idx:02d}of{num_shards:02d}" if num_shards > 1 else ""
+    log_path = Path(out_dir) / f"vllm_rollouts{suffix}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_fh = log_path.open("w", encoding="utf-8")
     proc: subprocess.Popen[bytes] | None = None
@@ -340,6 +381,10 @@ def run_rollout_generation(
             str(raw_dir / "gsm8k_train.jsonl"),
             "--ifeval-local-jsonl",
             str(raw_dir / "ifeval_train_tail.jsonl"),
+            "--num-shards",
+            str(num_shards),
+            "--shard-idx",
+            str(shard_idx),
         ]
         if resume:
             cmd.append("--resume")
@@ -358,9 +403,93 @@ def run_rollout_generation(
         log_fh.close()
         volume.commit()
 
-    summary_path = Path(out_dir) / "rollout_summary.json"
+    summary_path = Path(out_dir) / f"rollout_summary{suffix}.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
-    return {"status": "ok", "mode": "rollouts", "out_dir": out_dir, "summary": summary}
+    return {
+        "status": "ok",
+        "mode": "rollouts",
+        "shard_idx": shard_idx,
+        "num_shards": num_shards,
+        "out_dir": out_dir,
+        "summary": summary,
+    }
+
+
+@app.function(
+    image=hopper_image,
+    cpu=2,
+    memory=8192,
+    volumes={"/mnt/halo": volume},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+    timeout=4 * 3600,
+)
+def orchestrate_rollouts(
+    eval_dataset_repo: str = EVAL_DATASET_DEFAULT,
+    model_id: str = STAGE1_MODEL_DEFAULT,
+    out_dir: str = ROLLOUT_DIR_DEFAULT,
+    max_audit_prompts: int = 900,
+    max_turn2_prompts: int = 450,
+    max_replay_prompts: int = 360,
+    max_prompt_tokens: int = MAX_PROMPT_TOKENS_DEFAULT,
+    concurrency: int = 24,
+    seed: int = 42,
+    resume: bool = False,
+    pilot: int | None = None,
+    num_shards: int = 1,
+    skip_stage: bool = False,
+) -> dict[str, object]:
+    """Remote coordinator so ``modal run --detach`` survives local disconnects across 1..N parallel H200 workers."""
+    if num_shards < 1:
+        raise ValueError(f"num_shards must be >= 1, got {num_shards}")
+    volume.reload()
+    raw_dir = Path("/mnt/halo/grpo_raw")
+    required = ("audit_train.jsonl", "audit_test.jsonl", "gsm8k_train.jsonl", "ifeval_train_tail.jsonl", "ifeval_eval200.jsonl")
+    if not skip_stage or any(not (raw_dir / req).exists() for req in required):
+        stage_rollout_inputs.local(eval_dataset_repo=eval_dataset_repo)
+
+    if num_shards == 1:
+        return run_rollout_generation.remote(
+            model_id=model_id,
+            out_dir=out_dir,
+            max_audit_prompts=max_audit_prompts,
+            max_turn2_prompts=max_turn2_prompts,
+            max_replay_prompts=max_replay_prompts,
+            max_prompt_tokens=max_prompt_tokens,
+            concurrency=concurrency,
+            seed=seed,
+            resume=resume,
+            pilot=pilot,
+            num_shards=1,
+            shard_idx=0,
+        )
+
+    shard_args = [
+        (
+            model_id,
+            out_dir,
+            max_audit_prompts,
+            max_turn2_prompts,
+            max_replay_prompts,
+            max_prompt_tokens,
+            4096,
+            0.8,
+            concurrency,
+            seed,
+            resume,
+            pilot,
+            num_shards,
+            idx,
+        )
+        for idx in range(num_shards)
+    ]
+    shard_results = list(run_rollout_generation.starmap(shard_args))
+    volume.reload()
+    combined = _aggregate_shard_summaries(shard_results)
+    out_path = Path(out_dir) / "rollout_summary_combined.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(combined, indent=2), encoding="utf-8")
+    volume.commit()
+    return {"status": "ok", "mode": "rollouts_parallel", "out_dir": out_dir, "summary": combined}
 
 
 @app.function(
@@ -402,12 +531,21 @@ def prepare_and_verify_grpo(
 
     volume.reload()
     rdir = Path(rollout_dir)
-    shard_res = export_whitecircle_shards(rdir / "turn2_rollouts.jsonl", Path("/mnt/halo/grpo_wc_shards"), shard_size=350)
+    turn1_files = _discover_rollout_files(rdir, "turn1_rollouts")
+    turn2_files = _discover_rollout_files(rdir, "turn2_rollouts")
+    replay_files = _discover_rollout_files(rdir, "replay_rollouts")
+    if not turn2_files and export_shards_only:
+        raise FileNotFoundError(f"No turn2_rollouts*.jsonl files found in {rdir}")
+    shard_res = (
+        export_whitecircle_shards(turn2_files, Path("/mnt/halo/grpo_wc_shards"), shard_size=350)
+        if turn2_files
+        else {"exported_rows": 0, "num_shards": 0, "shards": []}
+    )
     if export_shards_only:
         volume.commit()
         return {"status": "ok", "mode": "export_shards", "shards": shard_res}
 
-    rollout_files = [p for p in (rdir / "turn1_rollouts.jsonl", rdir / "turn2_rollouts.jsonl", rdir / "replay_rollouts.jsonl") if p.exists()]
+    rollout_files = [*turn1_files, *turn2_files, *replay_files]
     if not rollout_files:
         raise FileNotFoundError(f"No rollout JSONLs found in {rdir}")
 
@@ -616,14 +754,15 @@ def main(
     concurrency: int = 24,
     seed: int = 42,
     pilot: int | None = None,
+    num_shards: int = 1,
+    skip_stage: bool = False,
     resume: bool = False,
     overwrite: bool = False,
 ) -> None:
     """Run Stage-2 GRPO pipeline: rollouts, export_shards, prep, sweep, full, or upload."""
     if mode == "rollouts":
-        staged = stage_rollout_inputs.remote(eval_dataset_repo=eval_dataset_repo)
-        print("STAGED_INPUTS:", json.dumps(staged, indent=2))
-        res = run_rollout_generation.remote(
+        res = orchestrate_rollouts.remote(
+            eval_dataset_repo=eval_dataset_repo,
             model_id=model_id,
             out_dir=rollout_dir,
             max_audit_prompts=max_audit_prompts,
@@ -634,6 +773,8 @@ def main(
             seed=seed,
             resume=resume,
             pilot=pilot,
+            num_shards=num_shards,
+            skip_stage=skip_stage,
         )
         print("GRPO_ROLLOUT_RESULT:", json.dumps(res, indent=2))
     elif mode in {"export_shards", "prep"}:

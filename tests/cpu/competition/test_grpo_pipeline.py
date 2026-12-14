@@ -626,5 +626,123 @@ def test_modal_resolve_grpo_config_path_patches_yaml(monkeypatch: pytest.MonkeyP
     assert loaded["dataset"] == ["ash01825/custom-grpo"]
 
 
+@pytest.mark.cpu
+def test_sharded_rollout_partition_and_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    items = [_audit_item(f"doc_{i}", cik=f"{i:04d}") for i in range(4)]
+    train_jsonl = tmp_path / "train.jsonl"
+    train_jsonl.write_text("\n".join(json.dumps(it) for it in items) + "\n", encoding="utf-8")
+
+    gsm_path = tmp_path / "gsm.jsonl"
+    gsm_path.write_text(
+        "\n".join(json.dumps({"question": f"{i}+1?", "answer": f"#### {i + 1}"}) for i in range(4)) + "\n",
+        encoding="utf-8",
+    )
+    if_path = tmp_path / "if.jsonl"
+    if_path.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "key": 500 + i,
+                    "prompt": f"Say word {i}",
+                    "instruction_id_list": ["punctuation:no_comma"],
+                    "kwargs": [{}],
+                }
+            )
+            for i in range(4)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "sharded_rollouts"
+    orig_openai = grpo_gen.OpenAI
+    try:
+        for s_idx in range(2):
+            # Per shard: 2 Turn-1 prompts (each: 1 T1 call + 1 greedy T2 call), 1 Turn-2 prompt, 4 replay prompts (2 think + 2 nothink).
+            responses = [
+                [
+                    _make_choice("", [{"id": "c0", "name": "run_python", "arguments": json.dumps({"code": _VALID_PY_A})}]),
+                    _make_choice("", [{"id": "c0b", "name": "run_python", "arguments": json.dumps({"code": _VALID_PY_B})}]),
+                ],
+                [_make_choice(_CLEAN_JSON)],
+                [
+                    _make_choice("", [{"id": "c1", "name": "run_python", "arguments": json.dumps({"code": _VALID_PY_A})}]),
+                    _make_choice("", [{"id": "c1b", "name": "run_python", "arguments": json.dumps({"code": _CRASH_PY})}]),
+                ],
+                [_make_choice(_BAD_FP_JSON)],
+                [_make_choice(_CLEAN_JSON), _make_choice(_BAD_FP_JSON)],
+                [_make_choice("#### 1", reasoning_content="r"), _make_choice("#### 99", reasoning_content="w")],
+                [_make_choice("#### 2"), _make_choice("#### 99")],
+                [_make_choice("ok", reasoning_content="r"), _make_choice("bad, comma", reasoning_content="w")],
+                [_make_choice("ok"), _make_choice("bad, comma")],
+            ]
+            fake = _MultiChoiceFakeClient(responses)
+            grpo_gen.OpenAI = lambda **kwargs: fake  # type: ignore[assignment]
+            grpo_gen.generate_grpo_rollouts(
+                base_url="http://mock/v1",
+                model="mock",
+                train_jsonl=train_jsonl,
+                out_dir=out_dir,
+                group_size=2,
+                max_audit_prompts=4,
+                max_turn2_prompts=2,
+                max_replay_prompts=8,
+                concurrency=1,
+                num_shards=2,
+                shard_idx=s_idx,
+                gsm8k_local_jsonl=gsm_path,
+                ifeval_local_jsonl=if_path,
+            )
+    finally:
+        grpo_gen.OpenAI = orig_openai  # type: ignore[assignment]
+
+    t1_shards = sorted(out_dir.glob("turn1_rollouts_shard*.jsonl"))
+    t2_shards = sorted(out_dir.glob("turn2_rollouts_shard*.jsonl"))
+    rp_shards = sorted(out_dir.glob("replay_rollouts_shard*.jsonl"))
+    assert len(t1_shards) == 2 and len(t2_shards) == 2 and len(rp_shards) == 2
+
+    all_t1_ids = [json.loads(line)["prompt_id"] for p in t1_shards for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    all_t2_ids = [json.loads(line)["prompt_id"] for p in t2_shards for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    all_rp_rows = [json.loads(line) for p in rp_shards for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert sorted(all_t1_ids) == ["doc_0", "doc_1", "doc_2", "doc_3"]
+    assert len(set(all_t2_ids)) == 2
+    assert len({r["prompt_id"] for r in all_rp_rows}) == 8
+
+    # Verify each replay shard got balanced think=True / think=False.
+    for rp_path in rp_shards:
+        rows = [json.loads(line) for line in rp_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert sum(1 for r in rows if r["metadata"]["enable_thinking"]) == 2
+        assert sum(1 for r in rows if not r["metadata"]["enable_thinking"]) == 2
+
+    wc_res = grpo_bld.export_whitecircle_shards(t2_shards, tmp_path / "wc", shard_size=10)
+    assert wc_res["exported_rows"] == 2
+
+    if importlib.util.find_spec("modal") is None:
+        fake_modal = ModuleType("modal")
+
+        class _FakeObj:
+            def __getattr__(self, _name: str):
+                return self
+
+            def __call__(self, *args, **kwargs):
+                return self
+
+            def function(self, *args, **kwargs):
+                return lambda fn: fn
+
+            def local_entrypoint(self, *args, **kwargs):
+                return lambda fn: fn
+
+        fake_modal.App = lambda *a, **k: _FakeObj()
+        fake_modal.Volume = _FakeObj()
+        fake_modal.Image = _FakeObj()
+        fake_modal.Secret = _FakeObj()
+        monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    from scripts.competition import modal_train_grpo as mtg  # noqa: PLC0415
+
+    assert mtg._discover_rollout_files(out_dir, "turn2_rollouts") == t2_shards
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
