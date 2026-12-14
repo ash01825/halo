@@ -792,10 +792,11 @@ def run_single_lr_sweep(
 def orchestrate_lr_sweep(
     model_id: str = STAGE1_MODEL_DEFAULT,
     dataset_repo: str = GRPO_DATASET_REPO_DEFAULT,
-    sweep_lrs: tuple[float, ...] = (5.0e-6, 1.0e-5, 1.5e-5),
+    sweep_lrs: str = "5e-6,1e-5,1.5e-5",
 ) -> dict[str, object]:
     """Fan out all 3 LR sweep arms in parallel across 4x B200 containers (~5-6 min wall-clock)."""
-    results = list(run_single_lr_sweep.starmap([(model_id, dataset_repo, float(lr)) for lr in sweep_lrs]))
+    parsed_lrs = [float(x.strip()) for x in sweep_lrs.split(",") if x.strip()]
+    results = list(run_single_lr_sweep.starmap([(model_id, dataset_repo, lr) for lr in parsed_lrs]))
     return {"status": "ok", "mode": "sweep_parallel", "results": results}
 
 
@@ -813,7 +814,7 @@ def run_stage2_grpo(
     push_model_repo: str = GRPO_MODEL_REPO_DEFAULT,
     output_dir: str = STAGE2_OUTPUT_DIR_DEFAULT,
     learning_rate: float = 1.0e-5,
-    sweep_lrs: tuple[float, ...] = (5.0e-6, 1.0e-5, 1.5e-5),
+    sweep_lrs: str = "5e-6,1e-5,1.5e-5",
     resume: bool = False,
     overwrite: bool = False,
 ) -> dict[str, object]:
@@ -833,7 +834,7 @@ def run_stage2_grpo(
 
     if mode == "sweep":
         sweep_results: list[dict[str, object]] = []
-        for lr in sweep_lrs:
+        for lr in [float(x.strip()) for x in sweep_lrs.split(",") if x.strip()]:
             lr_tag = f"{lr:.1e}".replace("+", "")
             sweep_out_dir = Path(f"/mnt/halo/checkpoints/nemotron-3.5-lightning-grpo-sweep-{lr_tag}")
             overrides = [

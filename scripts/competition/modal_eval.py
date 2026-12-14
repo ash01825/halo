@@ -221,7 +221,8 @@ def run_modal_eval(
         "0.88",
     ]
     os.environ["AUDIT_SANDBOX_PYTHON"] = "/opt/sandbox_venv/bin/python"
-    log_path = Path("/mnt/halo/evals/vllm_serve.log")
+    log_path = Path(f"/mnt/halo/evals/vllm_serve{tag_suffix}_seed{seed}.log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     log_fh = log_path.open("w", encoding="utf-8")
     proc: subprocess.Popen[bytes] | None = None
 
@@ -420,6 +421,43 @@ def run_modal_eval(
         volume.commit()
 
 
+@app.function(
+    image=hopper_image,
+    cpu=2,
+    memory=4096,
+    volumes={"/mnt/halo": volume},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+    timeout=3 * 3600,
+)
+def orchestrate_multi_seed_eval(
+    model_id: str = MODEL_ID_DEFAULT,
+    dataset_repo: str = EVAL_DATASET_DEFAULT,
+    dataset_filename: str = "audit_test.jsonl",
+    tag: str = "",
+    seeds: str = "42,43,44",
+    enable_thinking: bool = False,
+    skip_stage: bool = False,
+) -> dict[str, object]:
+    """Run 3-seed full_eval in parallel across N x 1x H200 containers (disconnect-proof under --detach)."""
+    volume.reload()
+    eval_dir = Path("/mnt/halo/evals")
+    required = (dataset_filename, "gsm8k_test200.jsonl", "ifeval_train200.jsonl")
+    if not skip_stage or any(not (eval_dir / req).exists() for req in required):
+        prepare_eval_and_parity.local(
+            mode="full_eval",
+            model_id=model_id,
+            dataset_repo=dataset_repo,
+            dataset_filename=dataset_filename,
+        )
+    seed_list = [int(s.strip()) for s in seeds.split(",") if s.strip()]
+    args = [
+        ("full_eval", model_id, s, dataset_filename, tag, enable_thinking)
+        for s in seed_list
+    ]
+    results = list(run_modal_eval.starmap(args))
+    return {"status": "ok", "model_id": model_id, "tag": tag, "dataset_filename": dataset_filename, "results": results}
+
+
 @app.local_entrypoint()
 def main(
     mode: str = "parity_smoke",
@@ -428,12 +466,27 @@ def main(
     dataset_filename: str = "audit_test.jsonl",
     tag: str = "",
     seed: int = 42,
+    seeds: str = "",
     out_dir: str = "",
     enable_thinking: bool = False,
+    skip_stage: bool = False,
 ) -> None:
-    """Launch Modal parity smoke check or full Gate 1/2/3 eval."""
+    """Launch Modal parity smoke check or full Gate 1/2/3 eval (single-seed or parallel --seeds 42,43,44)."""
     if mode not in {"parity_smoke", "full_eval"}:
         raise ValueError(f"Unsupported mode {mode!r}; expected 'parity_smoke' or 'full_eval'")
+
+    if mode == "full_eval" and seeds.strip():
+        res = orchestrate_multi_seed_eval.remote(
+            model_id=model_id,
+            dataset_repo=dataset_repo,
+            dataset_filename=dataset_filename,
+            tag=tag,
+            seeds=seeds,
+            enable_thinking=enable_thinking,
+            skip_stage=skip_stage,
+        )
+        print("MULTI_SEED_EVAL_RESULT:", json.dumps(res, indent=2))
+        return
 
     out_root = Path(out_dir) if out_dir else (Path.home() / "halo_audit_data/step1f")
     out_root.mkdir(parents=True, exist_ok=True)
