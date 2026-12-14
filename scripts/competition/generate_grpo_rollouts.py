@@ -792,7 +792,7 @@ def generate_grpo_rollouts(
                 group_size=group_size,
                 temperature=temperature,
                 max_tokens=max_completion_tokens,
-                seed=seed + 10000 + shard_idx * 1000 + idx,
+                seed=seed + 100000 + shard_idx * 10000 + idx,
             ): ctx
             for idx, ctx in pending_t2
         }
@@ -841,7 +841,7 @@ def generate_grpo_rollouts(
                 group_size=group_size,
                 temperature=temperature,
                 max_tokens=max_completion_tokens,
-                seed=seed + 20000 + idx,
+                seed=seed + 500000 + idx,
             ): spec
             for idx, spec in pending_rp
         }

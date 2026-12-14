@@ -317,7 +317,7 @@ def run_rollout_generation(
         "--reasoning-parser",
         "nemotron_v3",
         "--max-model-len",
-        "32768",
+        "65536",
         "--gpu-memory-utilization",
         "0.88",
     ]
@@ -421,7 +421,7 @@ def run_rollout_generation(
     memory=8192,
     volumes={"/mnt/halo": volume},
     secrets=[modal.Secret.from_name("huggingface-secret")],
-    timeout=4 * 3600,
+    timeout=5 * 3600,
 )
 def orchestrate_rollouts(
     eval_dataset_repo: str = EVAL_DATASET_DEFAULT,
