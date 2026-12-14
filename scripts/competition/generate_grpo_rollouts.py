@@ -89,6 +89,48 @@ def _wire_tool_calls(msg: object) -> list[dict[str, object]]:
     return out
 
 
+def _messages_for_template(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Convert OpenAI wire-form string tool_call arguments into dicts for Jinja templates."""
+    out: list[dict[str, object]] = []
+    for msg in messages:
+        calls = msg.get("tool_calls")
+        if not isinstance(calls, list) or not calls:
+            out.append(msg)
+            continue
+        parsed_calls: list[dict[str, object]] = []
+        for tc in calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                raw = fn["arguments"]
+                try:
+                    parsed_args = json.loads(raw) if raw.strip() else {}
+                except json.JSONDecodeError:
+                    parsed_args = {}
+                if not isinstance(parsed_args, dict):
+                    parsed_args = {}
+                parsed_calls.append({**tc, "function": {**fn, "arguments": parsed_args}})
+            else:
+                parsed_calls.append(tc)
+        out.append({**msg, "tool_calls": parsed_calls})
+    return out
+
+
+def _is_valid_tool_call_args(raw_args: object) -> bool:
+    """Return True iff wire-form tool_call arguments parse into a JSON object dict (or empty/whitespace)."""
+    if isinstance(raw_args, dict):
+        return True
+    if not isinstance(raw_args, str):
+        return False
+    if not raw_args.strip():
+        return True
+    try:
+        return isinstance(json.loads(raw_args), dict)
+    except json.JSONDecodeError:
+        return False
+
+
 def _count_prompt_tokens(
     tokenizer: object | None,
     messages: list[dict[str, object]],
@@ -101,7 +143,7 @@ def _count_prompt_tokens(
     kwargs: dict[str, object] = {"tokenize": False, "add_generation_prompt": True}
     if tools_json:
         kwargs["tools"] = json.loads(tools_json)
-    rendered = tokenizer.apply_chat_template(messages, **kwargs)
+    rendered = tokenizer.apply_chat_template(_messages_for_template(messages), **kwargs)
     return len(tokenizer(rendered, add_special_tokens=False)["input_ids"])
 
 
@@ -208,7 +250,15 @@ def _sample_completions(
 
 def _build_completion_message(msg: object, *, include_reasoning: bool, include_tools: bool) -> dict[str, object]:
     content = str(getattr(msg, "content", None) or "")
-    wire_calls = _wire_tool_calls(msg) if include_tools else []
+    wire_calls = (
+        [
+            tc
+            for tc in _wire_tool_calls(msg)
+            if _is_valid_tool_call_args((tc.get("function") or {}).get("arguments"))
+        ]
+        if include_tools
+        else []
+    )
     reasoning = _reasoning_text(msg) if include_reasoning else ""
     return assistant_message(content, tool_calls=wire_calls or None, reasoning_content=reasoning or None)
 
@@ -244,7 +294,6 @@ def _generate_turn1_group(
     counts = Counter()
 
     for idx, (msg, finish_reason) in enumerate(sampled):
-        wire_calls = _wire_tool_calls(msg)
         comp_msg = _build_completion_message(msg, include_reasoning=False, include_tools=True)
         completions.append([comp_msg])
 
@@ -254,7 +303,7 @@ def _generate_turn1_group(
             continue
 
         code, tool_call_id, is_native = extract_tool_call_code(msg)
-        if code is None or (wire_calls and not is_native and not code.strip()):
+        if code is None or not is_native:
             rewards[idx] = -1.0
             counts["t1_missing_code"] += 1
             continue
@@ -586,7 +635,7 @@ def _seed_context_from_existing_turn1(item: dict[str, object], row: dict[str, ob
     best_ctx: dict[str, object] | None = None
     best_reward = -2.0
     for comp, reward in zip(row.get("completions", []), row.get("rewards", []), strict=False):
-        if float(reward) <= -0.5 or not comp:
+        if not comp:
             continue
         msg = comp[0]
         calls = msg.get("tool_calls") or []

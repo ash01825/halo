@@ -441,6 +441,19 @@ def prepare_and_verify_grpo(
     }
 
 
+def _resolve_grpo_config_path(dataset_repo: str, base_config_path: Path = Path(_REMOTE_CONFIG_PATH)) -> Path:
+    """Return base YAML or a temp copy patched with ``dataset`` (CLI --dataset override is refused by Halo)."""
+    if dataset_repo == GRPO_DATASET_REPO_DEFAULT:
+        return base_config_path
+    import yaml  # noqa: PLC0415
+
+    cfg = yaml.safe_load(base_config_path.read_text(encoding="utf-8")) or {}
+    cfg["dataset"] = [dataset_repo]
+    patched_path = Path("/tmp/grpo_nemotron_lightning_ep4_lora_override.yaml")
+    patched_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    return patched_path
+
+
 @app.function(
     image=blackwell_image,
     gpu="B200:4",
@@ -453,6 +466,7 @@ def run_stage2_grpo(
     model_id: str = STAGE1_MODEL_DEFAULT,
     dataset_repo: str = GRPO_DATASET_REPO_DEFAULT,
     push_model_repo: str = GRPO_MODEL_REPO_DEFAULT,
+    output_dir: str = STAGE2_OUTPUT_DIR_DEFAULT,
     learning_rate: float = 1.0e-5,
     sweep_lrs: tuple[float, ...] = (5.0e-6, 1.0e-5, 1.5e-5),
     resume: bool = False,
@@ -470,16 +484,16 @@ def run_stage2_grpo(
     for sub in ("hf", "hf/hub", "hf/datasets", "tmp", "checkpoints"):
         (Path("/mnt/halo") / sub).mkdir(parents=True, exist_ok=True)
     os.chdir("/workspace")
+    cfg_path = _resolve_grpo_config_path(dataset_repo)
 
     if mode == "sweep":
         sweep_results: list[dict[str, object]] = []
         for lr in sweep_lrs:
             lr_tag = f"{lr:.1e}".replace("+", "")
-            out_dir = Path(f"/mnt/halo/checkpoints/nemotron-3.5-lightning-grpo-sweep-{lr_tag}")
+            sweep_out_dir = Path(f"/mnt/halo/checkpoints/nemotron-3.5-lightning-grpo-sweep-{lr_tag}")
             overrides = [
                 wh.override("model_name_or_path", model_id),
-                wh.override("dataset", [dataset_repo]),
-                wh.override("output_dir", str(out_dir)),
+                wh.override("output_dir", str(sweep_out_dir)),
                 wh.override("overwrite_output_dir", True),
                 wh.override("learning_rate", float(lr)),
                 wh.override("max_steps", 20),
@@ -489,28 +503,27 @@ def run_stage2_grpo(
                 wh.override("report_to", "none"),
             ]
             result = wh.grpo(
-                wh.config_file(Path(_REMOTE_CONFIG_PATH)),
+                wh.config_file(cfg_path),
                 mode="offline",
                 nproc=4,
                 overrides=overrides,
             )
+            volume.commit()
             log_tail = ""
-            log_file = out_dir / "log" / "run.log"
+            log_file = sweep_out_dir / "log" / "run.log"
             if log_file.exists():
                 log_tail = log_file.read_text(encoding="utf-8", errors="replace")[-3000:]
             sweep_results.append(
-                {"lr": lr, "returncode": result.returncode, "output_dir": str(out_dir), "log_tail": log_tail}
+                {"lr": lr, "returncode": result.returncode, "output_dir": str(sweep_out_dir), "log_tail": log_tail}
             )
             if result.returncode != 0:
                 raise RuntimeError(f"Stage-2 GRPO LR sweep failed at lr={lr} (code {result.returncode})")
-        volume.commit()
         return {"status": "ok", "mode": "sweep", "results": sweep_results}
 
-    output_dir = Path(STAGE2_OUTPUT_DIR_DEFAULT)
+    full_out_dir = Path(output_dir)
     overrides = [
         wh.override("model_name_or_path", model_id),
-        wh.override("dataset", [dataset_repo]),
-        wh.override("output_dir", str(output_dir)),
+        wh.override("output_dir", str(full_out_dir)),
         wh.override("learning_rate", float(learning_rate)),
         wh.override("push_to_hub", False),
         wh.override("report_to", "none"),
@@ -526,7 +539,7 @@ def run_stage2_grpo(
         overrides.append(wh.override("overwrite_output_dir", True))
 
     result = wh.grpo(
-        wh.config_file(Path(_REMOTE_CONFIG_PATH)),
+        wh.config_file(cfg_path),
         mode="offline",
         nproc=4,
         overrides=overrides,
@@ -535,7 +548,7 @@ def run_stage2_grpo(
     if result.returncode != 0:
         raise RuntimeError(f"Halo Stage-2 Offline GRPO failed with exit code {result.returncode}")
 
-    export_dir = locate_merged_export(output_dir)
+    export_dir = locate_merged_export(full_out_dir)
     index_path = export_dir / "model.safetensors.index.json"
     tensor_count = len(json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]) if index_path.exists() else 0
 
@@ -549,7 +562,7 @@ def run_stage2_grpo(
         "status": "ok",
         "mode": "full",
         "learning_rate": learning_rate,
-        "output_dir": str(output_dir),
+        "output_dir": str(full_out_dir),
         "export_dir": str(export_dir),
         "tensor_count": tensor_count,
         "uploaded_repo": uploaded_repo,
@@ -640,6 +653,7 @@ def main(
             model_id=model_id,
             dataset_repo=dataset_repo,
             push_model_repo=push_model_repo,
+            output_dir=output_dir,
             learning_rate=learning_rate,
             resume=resume,
             overwrite=overwrite,

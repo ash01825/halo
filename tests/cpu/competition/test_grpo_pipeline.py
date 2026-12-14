@@ -1,11 +1,12 @@
 #!/usr/bin/env python
 """Unit tests for Phase D0 eval polish and Phase D1 Factorized Offline GRPO pipeline."""
 
+import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import yaml
@@ -375,7 +376,7 @@ def test_mixed_mode_replay_purity_and_grpo_dataset_builder(tmp_path: Path) -> No
         if line.strip()
     ]
     t2_merged = next(r for r in all_built if r["prompt_id"] == "doc_1__t2")
-    assert t2_merged["rewards"] == [1.15, 0.2, -1.0]
+    assert t2_merged["rewards"] == [1.15, 0.275, -1.0]
 
     train_docs = {json.loads(l)["doc_id"] for l in (built_dir / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()}
     val_docs = {json.loads(l)["doc_id"] for l in (built_dir / "val.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()}
@@ -446,5 +447,182 @@ def test_stage2_grpo_and_whitecircle_configs() -> None:
     assert term["source"] == "whitecircle"
     assert term["view"] == "final"
     assert term["max_concurrency"] == 1
-    assert term["on_error"] == "neutral"
+    assert term["on_error"] == "invalid"
     assert len(term["checklist"]) == 2
+
+
+@pytest.mark.cpu
+def test_count_prompt_tokens_parses_wire_form_tool_calls() -> None:
+    class _DictCheckingTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            for msg in messages:
+                for tc in msg.get("tool_calls") or []:
+                    args = tc["function"]["arguments"]
+                    assert isinstance(args, dict), f"expected dict arguments, got {type(args)}"
+                    _ = list(args.items())
+            return "rendered ok"
+
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [1, 2, 3]}
+
+    msgs = [
+        {"role": "user", "content": "check"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_python", "arguments": '{"code": "print(1)"}'}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "1"},
+        {"role": "user", "content": "done"},
+    ]
+    assert grpo_gen._count_prompt_tokens(_DictCheckingTokenizer(), msgs, TOOLS_JSON) == 3
+    # Original wire-form string must stay untouched.
+    assert isinstance(msgs[1]["tool_calls"][0]["function"]["arguments"], str)
+
+
+@pytest.mark.cpu
+def test_malformed_tool_calls_stripped_and_non_native_penalized(tmp_path: Path) -> None:
+    trunc_msg = _make_choice(
+        "partial",
+        [{"id": "c_bad", "name": "run_python", "arguments": '{"code": "print(1)'}],
+        finish_reason="length",
+    ).message
+    comp_msg = grpo_gen._build_completion_message(trunc_msg, include_reasoning=False, include_tools=True)
+    assert "tool_calls" not in comp_msg
+
+    norm_msg = grpo_bld._normalize_message(
+        {
+            "role": "assistant",
+            "content": "partial",
+            "tool_calls": [{"id": "c_bad", "type": "function", "function": {"name": "run_python", "arguments": "[1, 2]"}}],
+        }
+    )
+    assert norm_msg["tool_calls"] is None
+
+    # Non-native fenced python in Turn-1 must receive -1.0 rather than +1.0.
+    item = _audit_item()
+    train_jsonl = tmp_path / "train.jsonl"
+    train_jsonl.write_text(json.dumps(item) + "\n", encoding="utf-8")
+    fenced_reply = f"```python\n{_VALID_PY_A}\n```"
+    client = _MultiChoiceFakeClient(
+        [
+            [
+                _make_choice(fenced_reply, finish_reason="stop"),
+                _make_choice("", [{"id": "c_ok", "name": "run_python", "arguments": json.dumps({"code": _VALID_PY_A})}], finish_reason="stop"),
+            ],
+            [_make_choice(_CLEAN_JSON, finish_reason="stop")],
+        ]
+    )
+    orig_openai = grpo_gen.OpenAI
+    grpo_gen.OpenAI = lambda **kwargs: client  # type: ignore[assignment]
+    try:
+        out_dir = tmp_path / "r"
+        grpo_gen.generate_grpo_rollouts(
+            base_url="http://mock/v1",
+            model="mock",
+            train_jsonl=train_jsonl,
+            out_dir=out_dir,
+            group_size=2,
+            max_audit_prompts=1,
+            max_turn2_prompts=0,
+            max_replay_prompts=0,
+            concurrency=1,
+        )
+    finally:
+        grpo_gen.OpenAI = orig_openai  # type: ignore[assignment]
+    row = json.loads((out_dir / "turn1_rollouts.jsonl").read_text(encoding="utf-8").strip())
+    assert row["rewards"] == [-1.0, 1.0]
+
+
+@pytest.mark.cpu
+def test_resume_recovers_imperfect_turn2_seeds() -> None:
+    item = _audit_item()
+    row = {
+        "prompt_id": item["id"],
+        "completions": [
+            [
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c_fn", "type": "function", "function": {"name": "run_python", "arguments": json.dumps({"code": _VALID_PY_A})}}],
+                }
+            ]
+        ],
+        "rewards": [-0.8],
+    }
+    recovered = grpo_gen._seed_context_from_existing_turn1(item, row)
+    assert recovered is not None
+    assert recovered["greedy_reward"] == -0.8
+
+
+@pytest.mark.cpu
+def test_entity_split_and_duplicate_prompt_id_dedup(tmp_path: Path) -> None:
+    def _mk(pid: str, doc_id: str, cik: str, rewards: list[float]) -> dict[str, object]:
+        return {
+            "prompt_id": pid,
+            "doc_id": doc_id,
+            "group_type": "turn1_codegen",
+            "source": "sec_edgar",
+            "origin": "clean",
+            "metadata": {"cik": cik},
+            "prompt": [{"role": "user", "content": pid}],
+            "completions": [[{"role": "assistant", "content": "a"}], [{"role": "assistant", "content": "b"}]],
+            "rewards": rewards,
+            "tools": TOOLS_JSON,
+        }
+
+    rows = [
+        _mk("p1", "d1", "0001", [0.0, 0.0]),  # overwritten by duplicate below
+        _mk("p1", "d1", "0001", [1.0, -1.0]),
+        _mk("p2", "d2", "0001", [1.0, -0.5]),  # same CIK as d1
+        _mk("p3", "d3", "0002", [1.0, -0.5]),
+    ]
+    in_path = tmp_path / "dup.jsonl"
+    in_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "built"
+    stats = grpo_bld.build_grpo_dataset(rollout_jsonls=[in_path], out_dir=out_dir, val_fraction=0.5, seed=42)
+    assert stats["dropped_duplicate_prompt_id"] == 1
+    assert stats["kept_groups"] == 3
+    train_pids = {json.loads(l)["prompt_id"] for l in (out_dir / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()}
+    val_pids = {json.loads(l)["prompt_id"] for l in (out_dir / "val.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()}
+    # p1 and p2 share cik=0001 so they must stay in the exact same split.
+    assert ({"p1", "p2"} <= train_pids) or ({"p1", "p2"} <= val_pids)
+
+
+@pytest.mark.cpu
+def test_modal_resolve_grpo_config_path_patches_yaml(monkeypatch: pytest.MonkeyPatch) -> None:
+    if importlib.util.find_spec("modal") is None:
+        fake_modal = ModuleType("modal")
+
+        class _FakeObj:
+            def __getattr__(self, _name: str):
+                return self
+
+            def __call__(self, *args, **kwargs):
+                return self
+
+            def function(self, *args, **kwargs):
+                return lambda fn: fn
+
+            def local_entrypoint(self, *args, **kwargs):
+                return lambda fn: fn
+
+        fake_modal.App = lambda *a, **k: _FakeObj()
+        fake_modal.Volume = _FakeObj()
+        fake_modal.Image = _FakeObj()
+        fake_modal.Secret = _FakeObj()
+        monkeypatch.setitem(sys.modules, "modal", fake_modal)
+
+    from scripts.competition import modal_train_grpo as mtg  # noqa: PLC0415
+
+    base_cfg = Path(__file__).resolve().parents[3] / "scripts" / "competition" / "configs" / "grpo_nemotron_lightning_ep4_lora.yaml"
+    assert mtg._resolve_grpo_config_path(mtg.GRPO_DATASET_REPO_DEFAULT, base_cfg) == base_cfg
+    patched = mtg._resolve_grpo_config_path("ash01825/custom-grpo", base_cfg)
+    assert patched != base_cfg
+    loaded = yaml.safe_load(patched.read_text(encoding="utf-8"))
+    assert loaded["dataset"] == ["ash01825/custom-grpo"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -128,26 +128,34 @@ def _merge_wc_rewards(
     wc_scores: dict[tuple[str, str], list[float]],
     wc_weight: float,
 ) -> tuple[list[float], int]:
-    """Merge White Circle sidecar scores by (prompt_id, completion_hash) without positional drift."""
+    """Merge White Circle sidecar scores safely by (prompt_id, hash), mean-filling partial drops."""
     pid = str(row["prompt_id"])
     base_rewards = [float(r) for r in row["rewards"]]
     if not wc_scores or wc_weight == 0.0:
         return base_rewards, 0
 
-    matched = 0
+    matched_vals: list[float | None] = []
     consumed: dict[tuple[str, str], int] = Counter()
-    merged: list[float] = []
-    for comp, base_r in zip(row["completions"], base_rewards, strict=True):
+    for comp in row["completions"]:
         key = (pid, completion_content_hash(comp))
         candidates = wc_scores.get(key)
         idx = consumed[key]
         if candidates and idx < len(candidates):
             consumed[key] += 1
-            merged.append(round(base_r + wc_weight * candidates[idx], 6))
-            matched += 1
+            matched_vals.append(candidates[idx])
         else:
-            merged.append(base_r)
-    return merged, matched
+            matched_vals.append(None)
+
+    present = [v for v in matched_vals if v is not None]
+    if not present:
+        return base_rewards, 0
+
+    fallback_wc = sum(present) / len(present)
+    merged = [
+        round(base_r + wc_weight * (wc_val if wc_val is not None else fallback_wc), 6)
+        for base_r, wc_val in zip(base_rewards, matched_vals, strict=True)
+    ]
+    return merged, len(present)
 
 
 def _verify_row_with_tokenizer(
@@ -173,12 +181,15 @@ def _verify_row_with_tokenizer(
             [("completions", comp) for comp in row["completions"]],
         )
     else:
+        from scripts.competition.generate_grpo_rollouts import _messages_for_template  # noqa: PLC0415
+
         prompt_kwargs: dict[str, object] = {"tokenize": False, "add_generation_prompt": False}
         if parsed_tools is not None:
             prompt_kwargs["tools"] = parsed_tools
-        prompt_text = tokenizer.apply_chat_template(row["prompt"], **prompt_kwargs)
+        t_prompt = _messages_for_template(row["prompt"])
+        prompt_text = tokenizer.apply_chat_template(t_prompt, **prompt_kwargs)
         for comp in row["completions"]:
-            full_text = tokenizer.apply_chat_template([*row["prompt"], *comp], **prompt_kwargs)
+            full_text = tokenizer.apply_chat_template([*t_prompt, *_messages_for_template(comp)], **prompt_kwargs)
             if not full_text.startswith(prompt_text):
                 raise ValueError(f"Prefix invariant failed for prompt_id={row.get('prompt_id')}")
 
@@ -207,23 +218,44 @@ def _check_ifeval_holdout_overlap(rows: list[dict[str, object]], ifeval_eval_jso
                 raise ValueError(f"IFEval replay row {r.get('prompt_id')} leaks prompt from eval train[:200]")
 
 
+def _valid_tool_call_arguments_str(raw_args: object) -> str | None:
+    """Return a JSON object string if valid for Halo's parse_tool_call_arguments, else None."""
+    if isinstance(raw_args, dict):
+        return json.dumps(raw_args, ensure_ascii=False)
+    if not isinstance(raw_args, str):
+        return None
+    if not raw_args.strip():
+        return "{}"
+    try:
+        parsed = json.loads(raw_args)
+    except json.JSONDecodeError:
+        return None
+    return raw_args if isinstance(parsed, dict) else None
+
+
 def _normalize_message(msg: dict[str, object]) -> dict[str, object]:
-    """Normalize chat message dicts to a uniform 5-key Arrow struct across Turn-1, Turn-2, and replay."""
+    """Normalize chat message dicts to a uniform 5-key Arrow struct, dropping malformed tool_calls."""
     raw_calls = msg.get("tool_calls")
     norm_calls = None
     if isinstance(raw_calls, list) and raw_calls:
-        norm_calls = [
-            {
-                "id": str(tc.get("id") or "call_0"),
-                "type": str(tc.get("type") or "function"),
-                "function": {
-                    "name": str((tc.get("function") or {}).get("name") or ""),
-                    "arguments": str((tc.get("function") or {}).get("arguments") or ""),
-                },
-            }
-            for tc in raw_calls
-            if isinstance(tc, dict)
-        ] or None
+        cleaned_calls: list[dict[str, object]] = []
+        for tc in raw_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            if not isinstance(fn, dict):
+                continue
+            valid_args = _valid_tool_call_arguments_str(fn.get("arguments"))
+            if valid_args is None:
+                continue
+            cleaned_calls.append(
+                {
+                    "id": str(tc.get("id") or "call_0"),
+                    "type": str(tc.get("type") or "function"),
+                    "function": {"name": str(fn.get("name") or ""), "arguments": valid_args},
+                }
+            )
+        norm_calls = cleaned_calls or None
     return {
         "role": str(msg.get("role") or ""),
         "content": str(msg.get("content") or ""),
@@ -282,31 +314,41 @@ def _format_grpo_row(row: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _entity_group_key(row: dict[str, object]) -> str:
+    """Group by company/journal entity when present (keeping Turn-1, Turn-2, and sibling filings together)."""
+    meta = row.get("metadata")
+    if isinstance(meta, dict):
+        if meta.get("cik"):
+            return f"cik:{meta['cik']}"
+        if meta.get("journal_key"):
+            return f"journal:{meta['journal_key']}"
+    return f"doc:{row.get('doc_id') or row['prompt_id']}"
+
+
 def _split_entity_disjoint(
     rows: list[dict[str, object]],
     *,
     val_fraction: float,
     seed: int,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """Group by underlying doc_id so Turn-1 and Turn-2 of the same document stay in the same split."""
-    by_doc: dict[str, list[dict[str, object]]] = defaultdict(list)
+    """Split train/val by entity key so Turn-1/Turn-2 and sibling company/journal docs never cross splits."""
+    by_entity: dict[str, list[dict[str, object]]] = defaultdict(list)
     for row in rows:
-        doc_key = str(row.get("doc_id") or row["prompt_id"])
-        by_doc[doc_key].append(row)
+        by_entity[_entity_group_key(row)].append(row)
 
-    doc_keys = sorted(by_doc.keys())
+    entity_keys = sorted(by_entity.keys())
     rng = random.Random(seed)
-    rng.shuffle(doc_keys)
-    n_val_docs = max(1, round(len(doc_keys) * val_fraction)) if len(doc_keys) > 1 and val_fraction > 0 else 0
-    val_doc_set = set(doc_keys[:n_val_docs])
+    rng.shuffle(entity_keys)
+    n_val_entities = max(1, round(len(entity_keys) * val_fraction)) if len(entity_keys) > 1 and val_fraction > 0 else 0
+    val_entity_set = set(entity_keys[:n_val_entities])
 
     train_rows: list[dict[str, object]] = []
     val_rows: list[dict[str, object]] = []
-    for dk in doc_keys:
-        if dk in val_doc_set:
-            val_rows.extend(by_doc[dk])
+    for ek in entity_keys:
+        if ek in val_entity_set:
+            val_rows.extend(by_entity[ek])
         else:
-            train_rows.extend(by_doc[dk])
+            train_rows.extend(by_entity[ek])
     rng.shuffle(train_rows)
     rng.shuffle(val_rows)
     return train_rows, val_rows
@@ -327,9 +369,13 @@ def build_grpo_dataset(
     push_to_hub: str | None = None,
 ) -> dict[str, object]:
     """Validate, merge White Circle scores, filter degenerate groups, and emit Halo Offline GRPO splits."""
-    raw_rows: list[dict[str, object]] = []
+    deduped_by_pid: dict[str, dict[str, object]] = {}
+    total_loaded = 0
     for path in rollout_jsonls:
-        raw_rows.extend(_read_jsonl(path))
+        for row in _read_jsonl(path):
+            total_loaded += 1
+            deduped_by_pid[str(row["prompt_id"])] = row
+    raw_rows = list(deduped_by_pid.values())
 
     wc_scores = load_whitecircle_sidecar_scores(wc_sidecar_dir) if wc_sidecar_dir is not None else {}
     tokenizer = None
@@ -368,21 +414,26 @@ def build_grpo_dataset(
             continue
 
         row_copy = {**row, "rewards": merged_rewards}
-        if str(row_copy.get("origin") or "") == "general_replay":
-            if row_copy.get("tools") is not None:
-                raise ValueError(f"Replay row {row_copy.get('prompt_id')} must have tools=None")
-            replay_rows.append(row_copy)
+        row_norm = {
+            **row_copy,
+            "prompt": [_normalize_message(m) for m in row_copy["prompt"]],
+            "completions": [[_normalize_message(m) for m in comp] for comp in row_copy["completions"]],
+        }
+        if str(row_norm.get("origin") or "") == "general_replay":
+            if row_norm.get("tools") is not None:
+                raise ValueError(f"Replay row {row_norm.get('prompt_id')} must have tools=None")
+            replay_rows.append(row_norm)
         else:
-            if row_copy.get("tools") != TOOLS_JSON:
-                raise ValueError(f"Audit row {row_copy.get('prompt_id')} has unexpected tools field")
-            doc_id = str(row_copy.get("doc_id") or row_copy["prompt_id"])
+            if row_norm.get("tools") != TOOLS_JSON:
+                raise ValueError(f"Audit row {row_norm.get('prompt_id')} has unexpected tools field")
+            doc_id = str(row_norm.get("doc_id") or row_norm["prompt_id"])
             if doc_id in holdout_ids:
                 raise ValueError(f"Leakage detected: doc_id {doc_id} appears in holdout set")
-            audit_rows.append(row_copy)
+            audit_rows.append(row_norm)
 
         if tokenizer is not None:
-            prompt_tok_counts.append(_verify_row_with_tokenizer(row_copy, tokenizer, max_prompt_tokens))
-        kept.append(row_copy)
+            prompt_tok_counts.append(_verify_row_with_tokenizer(row_norm, tokenizer, max_prompt_tokens))
+        kept.append(row_norm)
 
     if not kept:
         raise ValueError("Zero non-degenerate GRPO rows remain after filtering")
@@ -441,7 +492,9 @@ def build_grpo_dataset(
 
     prompt_tok_counts.sort()
     stats: dict[str, object] = {
+        "input_groups_loaded": total_loaded,
         "input_groups": len(raw_rows),
+        "dropped_duplicate_prompt_id": total_loaded - len(raw_rows),
         "kept_groups": len(kept),
         "dropped_degenerate": dropped_degenerate,
         "dropped_malformed": dropped_bad,

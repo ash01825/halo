@@ -20,4 +20,4 @@ rewards:
     view: final
     max_concurrency: 1
     max_retries: 8
-    on_error: neutral
+    on_error: invalid
