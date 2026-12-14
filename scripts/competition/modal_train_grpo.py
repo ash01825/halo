@@ -620,7 +620,7 @@ def _resolve_grpo_config_path(dataset_repo: str, base_config_path: Path = Path(_
     memory=8192,
     volumes={"/mnt/halo": volume},
     secrets=[modal.Secret.from_name("whitecircle-secret")],
-    timeout=3600,
+    timeout=2 * 3600,
 )
 def score_whitecircle(
     rollout_dir: str = ROLLOUT_DIR_DEFAULT,
@@ -691,6 +691,7 @@ def score_whitecircle(
             shard_num = shard_file.stem.split("_")[-1]
             scored_file = out_path / f"wc_scored_{shard_num}.jsonl"
             if not (resume and scored_file.exists() and scored_file.stat().st_size > 0):
+                tmp_scored = out_path / f".wc_scored_{shard_num}.jsonl.tmp"
                 subprocess.run(
                     [
                         sys.executable,
@@ -699,11 +700,13 @@ def score_whitecircle(
                         "--input",
                         str(shard_file),
                         "--output",
-                        str(scored_file),
+                        str(tmp_scored),
                     ],
                     cwd="/workspace",
                     check=True,
                 )
+                tmp_scored.replace(scored_file)
+                volume.commit()
             rows_n = sum(1 for line in scored_file.read_text(encoding="utf-8").splitlines() if line.strip())
             total_scored_rows += rows_n
             scored_files.append(str(scored_file))
@@ -742,6 +745,12 @@ def run_single_lr_sweep(
     os.chdir("/workspace")
     cfg_path = _resolve_grpo_config_path(dataset_repo)
     lr_tag = f"{lr:.1e}".replace("+", "")
+    # Isolate mutable per-container caches on local NVMe /tmp so concurrent B200:4 sweep arms
+    # never collide on /mnt/halo/hf/* during volume.commit() (HF_HUB_CACHE stays read-only).
+    os.environ["TMPDIR"] = "/tmp"
+    os.environ["HF_DATASETS_CACHE"] = f"/tmp/hf_datasets_{lr_tag}"
+    os.environ["TRITON_CACHE_DIR"] = f"/tmp/triton_cache_{lr_tag}"
+    os.environ["FLASH_ATTENTION_CUTE_DSL_CACHE_DIR"] = f"/tmp/fa4_cache_{lr_tag}"
     sweep_out_dir = Path(f"/mnt/halo/checkpoints/nemotron-3.5-lightning-grpo-sweep-{lr_tag}")
     overrides = [
         wh.override("model_name_or_path", model_id),
