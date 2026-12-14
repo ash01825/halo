@@ -1,7 +1,8 @@
 # Stage-2 Factorized Offline GRPO LoRA — NVIDIA Nemotron 3.5 Lightning (30B-A3B BF16), EP=4 on 4x B200.
 # Modeled on examples/grpo/offline/nemotron_h/offline-grpo-nemotron-3.5-lightning-gsm8k-ep8.yaml for Halo 1.3.1.
-# Loads merged Stage-1 SFT checkpoint (`checkpoint-149`) with a fresh LoRA adapter so disable_adapter()
-# gives an exact zero-VRAM Stage-1 KL reference.
+# Loads merged Stage-1 SFT checkpoint (`checkpoint-149`) with a fresh LoRA adapter (`kl_beta: 0.04`).
+# Note: with native EP expert LoRA (`up_proj`/`down_proj`), Halo loads a separate frozen EP=4 KL reference
+# (~15 GiB/GPU extra), which fits comfortably on 4x B200 (192 GiB/GPU).
 # `test_size` and `num_eval_examples` are intentionally omitted.
 
 # --- Model ---

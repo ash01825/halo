@@ -47,7 +47,7 @@ except ImportError:
     render_prompt_completions = None
 
 from scripts.competition.perturbator import require_disjoint_splits  # noqa: E402
-from scripts.competition.protocol import TOOLS_JSON  # noqa: E402
+from scripts.competition.protocol import TOOLS_JSON, messages_for_template  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -69,10 +69,13 @@ def export_whitecircle_shards(
     *,
     shard_size: int = 350,
 ) -> dict[str, object]:
-    """Export Turn-2 Offline GRPO rollouts into 250-500-row shards for ``halo run score-offline-grpo``."""
+    """Export deduplicated Turn-2 Offline GRPO rollouts into shards for ``halo run score-offline-grpo``."""
     if shard_size < 1:
         raise ValueError(f"shard_size must be >= 1, got {shard_size}")
-    rows = _read_jsonl(turn2_jsonl)
+    deduped: dict[str, dict[str, object]] = {}
+    for row in _read_jsonl(turn2_jsonl):
+        deduped[str(row["prompt_id"])] = row
+    rows = list(deduped.values())
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("wc_shard_*.jsonl"):
         old.unlink()
@@ -181,15 +184,13 @@ def _verify_row_with_tokenizer(
             [("completions", comp) for comp in row["completions"]],
         )
     else:
-        from scripts.competition.generate_grpo_rollouts import _messages_for_template  # noqa: PLC0415
-
         prompt_kwargs: dict[str, object] = {"tokenize": False, "add_generation_prompt": False}
         if parsed_tools is not None:
             prompt_kwargs["tools"] = parsed_tools
-        t_prompt = _messages_for_template(row["prompt"])
+        t_prompt = messages_for_template(row["prompt"])
         prompt_text = tokenizer.apply_chat_template(t_prompt, **prompt_kwargs)
         for comp in row["completions"]:
-            full_text = tokenizer.apply_chat_template([*t_prompt, *_messages_for_template(comp)], **prompt_kwargs)
+            full_text = tokenizer.apply_chat_template([*t_prompt, *messages_for_template(comp)], **prompt_kwargs)
             if not full_text.startswith(prompt_text):
                 raise ValueError(f"Prefix invariant failed for prompt_id={row.get('prompt_id')}")
 

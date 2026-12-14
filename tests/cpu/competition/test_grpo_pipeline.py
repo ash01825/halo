@@ -332,12 +332,14 @@ def test_mixed_mode_replay_purity_and_grpo_dataset_builder(tmp_path: Path) -> No
     r_t2 = tmp_path / "t2.jsonl"
     r_rp = tmp_path / "rp.jsonl"
     r_t1.write_text("\n".join(json.dumps(x) for x in (doc1_t1, doc2_t1, degen_row)) + "\n", encoding="utf-8")
-    r_t2.write_text(json.dumps(doc1_t2) + "\n", encoding="utf-8")
+    stale_t2 = {**doc1_t2, "completions": [[{"role": "assistant", "content": "stale"}]]}
+    r_t2.write_text(json.dumps(stale_t2) + "\n" + json.dumps(doc1_t2) + "\n", encoding="utf-8")
     r_rp.write_text("\n".join(json.dumps(x) for x in (row_think, row_nothink)) + "\n", encoding="utf-8")
 
     shards_dir = tmp_path / "wc_shards"
     shard_res = grpo_bld.export_whitecircle_shards(r_t2, shards_dir, shard_size=2)
     assert shard_res["num_shards"] == 1
+    assert shard_res["exported_rows"] == 1
 
     # Simulated White Circle output dropped the middle completion ("dropped by wc")!
     sidecar_dir = tmp_path / "wc_scored"

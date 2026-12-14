@@ -356,10 +356,10 @@ def run_rollout_generation(
             except subprocess.TimeoutExpired:
                 proc.kill()
         log_fh.close()
+        volume.commit()
 
     summary_path = Path(out_dir) / "rollout_summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
-    volume.commit()
     return {"status": "ok", "mode": "rollouts", "out_dir": out_dir, "summary": summary}
 
 

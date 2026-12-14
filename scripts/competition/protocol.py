@@ -232,3 +232,31 @@ def validate_tool_call_messages(messages: list[dict[str, object]]) -> str | None
         if not isinstance(code, str) or not code.strip():
             return "empty_tool_code"
     return None
+
+
+def messages_for_template(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Convert OpenAI wire-form string tool_call arguments into dicts for Jinja chat templates."""
+    out: list[dict[str, object]] = []
+    for msg in messages:
+        calls = msg.get("tool_calls")
+        if not isinstance(calls, list) or not calls:
+            out.append(msg)
+            continue
+        parsed_calls: list[dict[str, object]] = []
+        for tc in calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                raw = fn["arguments"]
+                try:
+                    parsed_args = json.loads(raw) if raw.strip() else {}
+                except json.JSONDecodeError:
+                    parsed_args = {}
+                if not isinstance(parsed_args, dict):
+                    parsed_args = {}
+                parsed_calls.append({**tc, "function": {**fn, "arguments": parsed_args}})
+            else:
+                parsed_calls.append(tc)
+        out.append({**msg, "tool_calls": parsed_calls})
+    return out
