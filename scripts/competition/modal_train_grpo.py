@@ -86,6 +86,28 @@ hopper_image = (
     )
 )
 
+wc_image = (
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.1")
+    .entrypoint([])
+    .run_commands(
+        "pip install --no-cache-dir --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.1' "
+        "'whitecircle>=0.1.0,<0.3.0'"
+    )
+    .env(
+        {
+            "HALO_IN_CONTAINER": "1",
+            "HF_HOME": "/mnt/halo/hf",
+            "HF_HUB_CACHE": "/mnt/halo/hf/hub",
+            "HF_DATASETS_CACHE": "/mnt/halo/hf/datasets",
+        }
+    )
+    .add_local_dir(
+        str(_LOCAL_COMP_DIR),
+        remote_path="/workspace/scripts/competition",
+        ignore=["__pycache__", "*.pyc"],
+    )
+)
+
 vllm_image = (
     modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.1")
     .entrypoint([])
@@ -593,6 +615,178 @@ def _resolve_grpo_config_path(dataset_repo: str, base_config_path: Path = Path(_
 
 
 @app.function(
+    image=wc_image,
+    cpu=4,
+    memory=8192,
+    volumes={"/mnt/halo": volume},
+    secrets=[modal.Secret.from_name("whitecircle-secret")],
+    timeout=3600,
+)
+def score_whitecircle(
+    rollout_dir: str = ROLLOUT_DIR_DEFAULT,
+    out_dir: str = WC_SIDECAR_DIR_DEFAULT,
+    shards_dir: str = "",
+    env_id: str = "",
+    shard_size: int = 350,
+    resume: bool = False,
+) -> dict[str, object]:
+    """Sync White Circle epistemic policies and score Turn-2 Offline GRPO shards on Modal CPU."""
+    import yaml  # noqa: PLC0415
+
+    if export_whitecircle_shards is None:
+        raise RuntimeError("scripts.competition.build_grpo_dataset is unavailable inside wc_image")
+    target_env = (env_id or os.environ.get("WHITECIRCLE_ENV_ID") or "").strip()
+    if not target_env:
+        raise ValueError("WHITECIRCLE_ENV_ID is required (set in whitecircle-secret or pass --env-id)")
+
+    volume.reload()
+    rdir = Path(rollout_dir)
+    turn2_files = _discover_rollout_files(rdir, "turn2_rollouts")
+    if not turn2_files:
+        raise FileNotFoundError(f"No turn2_rollouts*.jsonl files found in {rdir}")
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    shard_path = Path(shards_dir) if shards_dir else (out_path / "shards")
+    shard_res = export_whitecircle_shards(turn2_files, shard_path, shard_size=shard_size)
+
+    policies_json = "/workspace/scripts/competition/configs/whitecircle_epistemic_policies.json"
+    sync_proc = subprocess.run(
+        [
+            sys.executable,
+            "scripts/before_training/create_whitecircle_policies.py",
+            "--environment-id",
+            target_env,
+            "--policies",
+            policies_json,
+        ],
+        cwd="/workspace",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    print(sync_proc.stdout)
+    idx = sync_proc.stdout.rfind("rewards:")
+    if idx < 0:
+        raise RuntimeError(f"create_whitecircle_policies.py did not print a rewards: block:\n{sync_proc.stdout}")
+    rewards_cfg = yaml.safe_load(sync_proc.stdout[idx:]) or {}
+    terms = rewards_cfg.get("rewards")
+    if not isinstance(terms, list) or not terms:
+        raise RuntimeError(f"Parsed empty rewards config from policy sync:\n{sync_proc.stdout[idx:]}")
+    for term in terms:
+        term["weight"] = 1.0
+        term["view"] = "final"
+        term["max_concurrency"] = 1
+        term["max_retries"] = 8
+        term["on_error"] = "invalid"
+
+    runtime_cfg = Path("/tmp/wc_score_runtime.yaml")
+    runtime_cfg.write_text(yaml.safe_dump(rewards_cfg, sort_keys=False), encoding="utf-8")
+
+    scored_files: list[str] = []
+    total_scored_rows = 0
+    try:
+        for shard_file_str in shard_res["shards"]:
+            shard_file = Path(str(shard_file_str))
+            shard_num = shard_file.stem.split("_")[-1]
+            scored_file = out_path / f"wc_scored_{shard_num}.jsonl"
+            if not (resume and scored_file.exists() and scored_file.stat().st_size > 0):
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "scripts/before_training/score_offline_grpo.py",
+                        str(runtime_cfg),
+                        "--input",
+                        str(shard_file),
+                        "--output",
+                        str(scored_file),
+                    ],
+                    cwd="/workspace",
+                    check=True,
+                )
+            rows_n = sum(1 for line in scored_file.read_text(encoding="utf-8").splitlines() if line.strip())
+            total_scored_rows += rows_n
+            scored_files.append(str(scored_file))
+    finally:
+        volume.commit()
+
+    return {
+        "status": "ok",
+        "mode": "score_wc",
+        "env_id": target_env,
+        "rewards_config": rewards_cfg,
+        "shards": shard_res,
+        "scored_files": scored_files,
+        "total_scored_rows": total_scored_rows,
+    }
+
+
+@app.function(
+    image=blackwell_image,
+    gpu="B200:4",
+    volumes={"/mnt/halo": volume},
+    secrets=[modal.Secret.from_name("huggingface-secret")],
+    timeout=2 * 3600,
+)
+def run_single_lr_sweep(
+    model_id: str = STAGE1_MODEL_DEFAULT,
+    dataset_repo: str = GRPO_DATASET_REPO_DEFAULT,
+    lr: float = 1.0e-5,
+) -> dict[str, object]:
+    """Run one 20-step LR sweep arm on its own 4x B200 container so all 3 LRs execute in parallel."""
+    import whitehalo as wh  # noqa: PLC0415
+
+    volume.reload()
+    for sub in ("hf", "hf/hub", "hf/datasets", "tmp", "checkpoints"):
+        (Path("/mnt/halo") / sub).mkdir(parents=True, exist_ok=True)
+    os.chdir("/workspace")
+    cfg_path = _resolve_grpo_config_path(dataset_repo)
+    lr_tag = f"{lr:.1e}".replace("+", "")
+    sweep_out_dir = Path(f"/mnt/halo/checkpoints/nemotron-3.5-lightning-grpo-sweep-{lr_tag}")
+    overrides = [
+        wh.override("model_name_or_path", model_id),
+        wh.override("output_dir", str(sweep_out_dir)),
+        wh.override("overwrite_output_dir", True),
+        wh.override("learning_rate", float(lr)),
+        wh.override("max_steps", 20),
+        wh.override("eval_steps", 10),
+        wh.override("save_strategy", "no"),
+        wh.override("push_to_hub", False),
+        wh.override("report_to", "none"),
+    ]
+    result = wh.grpo(
+        wh.config_file(cfg_path),
+        mode="offline",
+        nproc=4,
+        overrides=overrides,
+    )
+    volume.commit()
+    log_tail = ""
+    log_file = sweep_out_dir / "log" / "run.log"
+    if log_file.exists():
+        log_tail = log_file.read_text(encoding="utf-8", errors="replace")[-3000:]
+    if result.returncode != 0:
+        raise RuntimeError(f"Stage-2 GRPO LR sweep failed at lr={lr} (code {result.returncode})\n{log_tail}")
+    return {"lr": lr, "returncode": result.returncode, "output_dir": str(sweep_out_dir), "log_tail": log_tail}
+
+
+@app.function(
+    image=hopper_image,
+    cpu=2,
+    memory=4096,
+    timeout=2 * 3600,
+)
+def orchestrate_lr_sweep(
+    model_id: str = STAGE1_MODEL_DEFAULT,
+    dataset_repo: str = GRPO_DATASET_REPO_DEFAULT,
+    sweep_lrs: tuple[float, ...] = (5.0e-6, 1.0e-5, 1.5e-5),
+) -> dict[str, object]:
+    """Fan out all 3 LR sweep arms in parallel across 4x B200 containers (~5-6 min wall-clock)."""
+    results = list(run_single_lr_sweep.starmap([(model_id, dataset_repo, float(lr)) for lr in sweep_lrs]))
+    return {"status": "ok", "mode": "sweep_parallel", "results": results}
+
+
+@app.function(
     image=blackwell_image,
     gpu="B200:4",
     volumes={"/mnt/halo": volume},
@@ -788,9 +982,22 @@ def main(
             export_shards_only=(mode == "export_shards"),
         )
         print("GRPO_PREP_RESULT:", json.dumps(res, indent=2))
-    elif mode in {"sweep", "full"}:
+    elif mode == "score_wc":
+        res = score_whitecircle.remote(
+            rollout_dir=rollout_dir,
+            out_dir=wc_sidecar_dir,
+            resume=resume,
+        )
+        print("GRPO_WC_SCORE_RESULT:", json.dumps(res, indent=2))
+    elif mode == "sweep":
+        res = orchestrate_lr_sweep.remote(
+            model_id=model_id,
+            dataset_repo=dataset_repo,
+        )
+        print("STAGE2_GRPO_SWEEP_RESULT:", json.dumps(res, indent=2))
+    elif mode == "full":
         res = run_stage2_grpo.remote(
-            mode=mode,
+            mode="full",
             model_id=model_id,
             dataset_repo=dataset_repo,
             push_model_repo=push_model_repo,
@@ -804,4 +1011,6 @@ def main(
         res = upload_grpo_export.remote(output_dir=output_dir, push_model_repo=push_model_repo)
         print("UPLOAD_GRPO_RESULT:", json.dumps(res, indent=2))
     else:
-        raise ValueError(f"Unsupported mode {mode!r}; expected rollouts, export_shards, prep, sweep, full, or upload")
+        raise ValueError(
+            f"Unsupported mode {mode!r}; expected rollouts, export_shards, score_wc, prep, sweep, full, or upload"
+        )
