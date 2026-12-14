@@ -119,7 +119,7 @@ finetune:
   generated_with: ["nebius: Qwen/Qwen3.8-27B", "modal vLLM: ash01825/nemotron-3.5-lightning-auditor-sft"]    # models that generated the data, each as "<service>: <model>"
   eval_command: "python -m scripts.competition.eval_auditor --base-url http://localhost:8000/v1 --model ash01825/nemotron-3.5-lightning-auditor-grpo --dataset ash01825/halo-audit-eval --seed 42"      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: "ash01825/halo-audit-eval (audit_test.jsonl)"         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
+  post: "https://x.com/JoyBoy_Ash/status/2132429651373178975"              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
 
 # ------------------------------------------------------------------------------------------------------------
